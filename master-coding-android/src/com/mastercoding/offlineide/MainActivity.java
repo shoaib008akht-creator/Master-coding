@@ -204,20 +204,54 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getRuntimeInfo() {
+            String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "unknown";
+            return "{\"abi\":\"" + abi + "\",\"sdk\":" + Build.VERSION.SDK_INT
+                + ",\"bundled\":[\"javascript\",\"html\",\"css\",\"json\",\"markdown\",\"sql\"]}";
+        }
+
+        private String stripSqlStringsAndComments(String s) {
+            StringBuilder out = new StringBuilder(s.length());
+            char q = 0;
+            boolean lineC = false, blockC = false;
+            int n = s.length();
+            for (int i = 0; i < n; i++) {
+                char ch = s.charAt(i);
+                char nx = i + 1 < n ? s.charAt(i + 1) : '\0';
+                if (lineC) { if (ch == '\n') { lineC = false; out.append('\n'); } continue; }
+                if (blockC) { if (ch == '*' && nx == '/') { blockC = false; i++; } continue; }
+                if (q != 0) {
+                    if (ch == q) { if (nx == q) i++; else q = 0; }
+                    continue;
+                }
+                if (ch == '-' && nx == '-') { lineC = true; i++; continue; }
+                if (ch == '/' && nx == '*') { blockC = true; i++; continue; }
+                if (ch == '\'' || ch == '"') { q = ch; out.append(' '); continue; }
+                out.append(ch);
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
         public String runSql(String sqlScript) {
             SQLiteDatabase db = null;
             StringBuilder out = new StringBuilder();
+            int currentStmtLine = 1;
             try {
                 db = SQLiteDatabase.create(null);
                 java.util.List<String> stmts = new java.util.ArrayList<>();
+                java.util.List<Integer> stmtLines = new java.util.ArrayList<>();
                 StringBuilder cur = new StringBuilder();
                 char quote = 0;
                 boolean lineComment = false;
                 boolean blockComment = false;
+                int lineNo = 1;
+                int curStartLine = 0;
                 int n = sqlScript != null ? sqlScript.length() : 0;
                 for (int i = 0; i < n; i++) {
                     char ch = sqlScript.charAt(i);
                     char nx = i + 1 < n ? sqlScript.charAt(i + 1) : '\0';
+                    if (ch == '\n') lineNo++;
                     if (lineComment) {
                         if (ch == '\n') { lineComment = false; cur.append('\n'); }
                         continue;
@@ -236,54 +270,65 @@ public class MainActivity extends Activity {
                     }
                     if (ch == '-' && nx == '-') { lineComment = true; i++; continue; }
                     if (ch == '/' && nx == '*') { blockComment = true; i++; continue; }
-                    if (ch == '\'' || ch == '"') { quote = ch; cur.append(ch); continue; }
+                    if (ch == '\'' || ch == '"') {
+                        if (curStartLine == 0) curStartLine = (ch == '\n' ? lineNo - 1 : lineNo);
+                        quote = ch; cur.append(ch); continue;
+                    }
                     if (ch == ';') {
                         String s = cur.toString().trim();
-                        if (!s.isEmpty()) stmts.add(s);
+                        if (!s.isEmpty()) { stmts.add(s); stmtLines.add(curStartLine > 0 ? curStartLine : lineNo); }
                         cur.setLength(0);
+                        curStartLine = 0;
                     } else {
+                        if (curStartLine == 0 && !Character.isWhitespace(ch)) curStartLine = lineNo;
                         cur.append(ch);
                     }
                 }
                 String tail = cur.toString().trim();
-                if (!tail.isEmpty()) stmts.add(tail);
+                if (!tail.isEmpty()) { stmts.add(tail); stmtLines.add(curStartLine > 0 ? curStartLine : lineNo); }
 
-                for (String stmt : stmts) {
-                    String up = stmt.toUpperCase(java.util.Locale.ROOT);
-                    if (up.startsWith("ATTACH") || up.contains(" ATTACH ")) {
-                        return "SQL_ERROR: ATTACH DATABASE is disabled inside the sandboxed in-memory SQLite engine.";
+                for (int si = 0; si < stmts.size(); si++) {
+                    String stmt = stmts.get(si);
+                    currentStmtLine = stmtLines.get(si);
+                    String stripped = stripSqlStringsAndComments(stmt).toUpperCase(java.util.Locale.ROOT);
+                    if (stripped.matches("(?s).*\\bATTACH\\b.*")) {
+                        return "SQL_ERROR_LINE:" + currentStmtLine + ": ATTACH DATABASE is disabled inside the sandboxed in-memory SQLite engine.";
                     }
-                    if (up.startsWith("SELECT") || up.startsWith("PRAGMA") || up.startsWith("EXPLAIN") || up.startsWith("WITH")) {
+                    String upLead = stripped.trim();
+                    if (upLead.startsWith("SELECT") || upLead.startsWith("PRAGMA") || upLead.startsWith("EXPLAIN") || upLead.startsWith("WITH") || upLead.startsWith("VALUES")) {
                         Cursor c = db.rawQuery(stmt, null);
-                        String[] cols = c.getColumnNames();
-                        for (int i = 0; i < cols.length; i++) {
-                            if (i > 0) out.append(" | ");
-                            out.append(cols[i]);
-                        }
-                        out.append("\n");
-                        for (int i = 0; i < cols.length; i++) {
-                            if (i > 0) out.append("-+-");
-                            out.append("--------");
-                        }
-                        out.append("\n");
-                        int rows = 0;
-                        while (c.moveToNext()) {
+                        try {
+                            String[] cols = c.getColumnNames();
                             for (int i = 0; i < cols.length; i++) {
                                 if (i > 0) out.append(" | ");
-                                String v = c.getString(i);
-                                out.append(v != null ? v : "NULL");
+                                out.append(cols[i]);
                             }
                             out.append("\n");
-                            if (++rows >= 2000) { out.append("... (truncated at 2000 rows)\n"); break; }
+                            for (int i = 0; i < cols.length; i++) {
+                                if (i > 0) out.append("-+-");
+                                out.append("--------");
+                            }
+                            out.append("\n");
+                            int rows = 0;
+                            while (c.moveToNext()) {
+                                for (int i = 0; i < cols.length; i++) {
+                                    if (i > 0) out.append(" | ");
+                                    String v = c.getString(i);
+                                    out.append(v != null ? v : "NULL");
+                                }
+                                out.append("\n");
+                                if (++rows >= 2000) { out.append("... (truncated at 2000 rows)\n"); break; }
+                            }
+                            out.append("\n");
+                        } finally {
+                            c.close();
                         }
-                        c.close();
-                        out.append("\n");
                     } else {
                         db.execSQL(stmt);
                     }
                 }
             } catch (Exception e) {
-                return "SQL_ERROR: " + (e.getMessage() != null ? e.getMessage() : e.toString());
+                return "SQL_ERROR_LINE:" + currentStmtLine + ": " + (e.getMessage() != null ? e.getMessage() : e.toString());
             } finally {
                 if (db != null) db.close();
             }

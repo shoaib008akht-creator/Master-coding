@@ -1,76 +1,81 @@
-# Master Coding Offline IDE — Language Compatibility & Verification Report (v2.6.0)
+# Master Coding Offline IDE — Language Compatibility & Verification Report (v2.7.0)
 
-> **Build:** `com.mastercoding.offlineide` · `versionName="2.6.0"` · `versionCode="8"` · `minSdk=24` · `targetSdk=35`
+> **Build:** `com.mastercoding.offlineide` · `versionName="2.7.0"` · `versionCode="9"` · `minSdk=24` · `targetSdk=35`
 > **Signing Key:** Original release certificate preserved (`SHA-256: a8cad95d57a0a494d155272cd51272e7b4cce7eed848ce4c6264717c584b9233`, APK Signature Scheme v2 + v3 verified).
-> **UI Preservation:** Classic Dev-C++ / royal-blue & white UI, 21 SVG logos, glossy launcher icon, tabs, panels, and adjustable 7-row computer keyboard preserved unchanged. Only essential status badge text/tooltips were made honest (`offline` / `partial` / `missing`).
+> **APK Size / SHA-256:** `489,262` bytes · `98546a6023ed9b412d36f0353c12c8e525a56cc76b99c77d0fc0000329f22e67`
+> **Source ZIP Size / SHA-256:** `187,220` bytes · `ef98f03d1c8c61d86227ee0e152b40529e2648ff8db4bdc9bd02d1b36ceecff4`
+> **UI & Keyboard Preservation:** Existing Dev-C++ / royal-blue & white UI unchanged. **Keyboard keycaps restored to uppercase `Q–Z` matching your reference screenshot while typing produces lowercase (`a–z`) by default** (Shift/Caps activates uppercase with highlighted modifier button).
 > **Pre-Audit Backup:** Preserved intact at `/home/antigravity/backups/pre-audit-v2.4.0/`.
 
 ---
 
-## 1. Architecture Truth: Standalone APK vs. Full PC-Level Native Toolchains
+## 1. APK-Bundled vs. Separately Installed Local Runtimes (Truthful Architecture)
 
-Why does the standalone APK stay **~478 KB** instead of bundling GCC/OpenJDK/Go/Rust/Dart/.NET?
-- Genuine `arm64-v8a` native toolchains (`GCC`, `OpenJDK`, `Go`, `Rust`, `.NET`, `Dart`, `PHP`, `Ruby`, `Perl`, `Octave`, `kotlinc`) total **1–3+ GB** and **cannot** execute directly from APK `assets/` on modern Android (API 29–35) due to **W^X / SELinux `noexec`** restrictions.
-- **Standalone APK (No Termux / No Server / Airplane Mode):** Runs genuine native **JavaScript (WebView V8)**, **HTML/CSS/Markdown (WebView)**, **JSON (`JSON.parse`)**, and **SQL (Android `SQLiteDatabase` in-memory)**, plus built-in subset JS interpreters for basic programs. Complex PC-level libraries, multi-file linking, and native extensions are **not** pretended to be native GCC/JDK.
-- **Full PC-Level Local Mode (`server.py` + `setup-offline-toolchains.sh` / `.bat`):** Install native compilers **once** in Termux (on-device) or on your Linux/Windows PC, then disconnect internet / enable Airplane Mode and point the app Server URL to `http://127.0.0.1:8080`. **No cloud APIs and no silent online fallback are used anywhere.**
-
----
-
-## 2. Language-Wise Verification Table (21 Catalog Languages + Swift, Lua, R, `tsc`)
-
-Statuses strictly use: **`FULLY OFFLINE`** · **`PARTIALLY OFFLINE`** · **`NOT INSTALLED`** · **`NOT SUPPORTED`**.
-
-| # | Language | Actual Compiler / Runtime (VM / Server Audit) | Install Status (Test VM) | Standalone APK Support | Offline Execution Status (w/ `server.py`) | Standard Library Status | Advanced Feature Limitations | v2.6.0 Test Result |
-|---|---|---|---|---|---|---|---|---|
-| 1 | **C** | `gcc 13.3.0` (`clang 18.1.3` also present) | Installed | `PARTIALLY OFFLINE` (subset JS interpreter w/ local `#include "h"`) | `FULLY OFFLINE` | Full glibc / `-lm` via server | Standalone subset lacks pointers/structs/full libc; server auto-links sibling `.c` helpers & supports `-D`/`-O`/flags & CLI args | **PASS** (basic, multi-file `mf_helper.c`+`.h`, `-DTEST_VAL=99`, argv, 3× repeat) |
-| 2 | **C++** | `g++ 13.3.0` (`clang++ 18.1.3` also present) | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full libstdc++ (`-std=c++20`) via server | Standalone subset lacks STL containers/templates/OOP; server auto-links sibling `.cpp` helpers | **PASS** (basic, multi-file `mf_math.cpp`+`.hpp`) |
-| 3 | **Python** | `Python 3.12.16` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full stdlib via server (`PYTHONPATH` set) | Standalone subset lacks native C extensions (NumPy/etc.), classes, modules | **PASS** (basic, multi-file `import mf_mod`, 5,000-line file, `runtime_error` line 2) |
-| 4 | **Java** | `OpenJDK javac/java 21.0.13` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full JDK 21 via server (`-sourcepath`) | Standalone APK has no bundled JVM; server compiles/runs multi-file packages | **PASS** (basic, multi-file `MfJavaHelper.java`) |
-| 5 | **JavaScript** | `Node.js v22.23.5` / Android WebView V8 | Installed | `FULLY OFFLINE` (real WebView V8) | `FULLY OFFLINE` | Full ES2023+ built-ins; Node APIs via server | No `fs`/`child_process` inside standalone WebView sandbox | **PASS** (server + standalone unit test) |
-| 6 | **TypeScript** | `Node.js v22.23.5 --experimental-strip-types` (`tsc` not installed) | Node installed; `tsc` missing | `PARTIALLY OFFLINE` (regex type-strip + V8, no type checker) | `PARTIALLY OFFLINE` (type-strip only until `tsc` installed) | JS runtime stdlib; server auto-switches to `tsc --noEmit` when installed | Enums/namespaces & static type errors require installing `tsc` | **PASS** (strip-types run; `tsc` diagnostic parser unit-tested) |
-| 7 | **HTML** | Built-in checker + WebView renderer | Built-in | `FULLY OFFLINE` | `FULLY OFFLINE` | Full HTML5 / WebView | Server `/api/preview/raw/?lang=html` verified | **PASS** (F9 tag mismatch line 4, valid clean, preview API) |
-| 8 | **CSS** | Built-in checker + WebView renderer | Built-in | `FULLY OFFLINE` | `FULLY OFFLINE` | Full CSS3 / WebView | F9 checks braces/strings/comments (no full CSS property spec linter) | **PASS** (F9 unclosed brace line 1, valid clean) |
-| 9 | **C#** | `.NET SDK 10.0.115` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full .NET 10 BCL via server | Standalone APK has no .NET runtime; server auto-copies sibling helper `.cs` files | **PASS** (basic, multi-file `MfHelper.cs`) |
-| 10 | **Go** | `Go 1.24.3` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full Go stdlib via server | Standalone APK has no Go toolchain; flags/args forwarded on server | **PASS** (basic execution) |
-| 11 | **Rust** | `rustc 1.100.0` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full `std` via server | Standalone APK has no Rust toolchain; Cargo crates require offline cache | **PASS** (basic execution) |
-| 12 | **PHP** | `PHP 8.3.6` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full PHP 8.3 CLI via server | Standalone APK has no PHP binary | **PASS** (basic execution) |
-| 13 | **Ruby** | `Ruby 3.2.3` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full Ruby 3.2 stdlib via server | Standalone APK has no Ruby binary | **PASS** (basic execution) |
-| 14 | **Kotlin** | `kotlinc` not installed (apt only has ancient 1.3.31) | **Not Installed** | `PARTIALLY OFFLINE` (subset JS interpreter) | `NOT INSTALLED` | N/A until modern `kotlinc` installed | Honestly returns `errorType: "unavailable"`; parser unit-tested | **PASS** (honest unavailable + parser unit test) |
-| 15 | **Bash** | `GNU bash 5.2.21` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Core shell + Linux utils via server | Standalone APK has no POSIX shell | **PASS** (basic execution) |
-| 16 | **MATLAB / Octave** | `octave` not installed (apt candidate `8.4.0`) | **Not Installed** | `PARTIALLY OFFLINE` (basic array/disp subset) | `NOT INSTALLED` | N/A until `octave` installed | Parser unit-tested for `parse error near line N` | **PASS** (parser unit test; server honest unavailable) |
-| 17 | **Dart** | `Dart SDK 3.14.0` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full Dart SDK via server | Standalone APK has no Dart VM | **PASS** (basic run + F9 `dart analyze` exact line `2:11`) |
-| 18 | **SQL** | `SQLite 3.50.6` / Android `SQLiteDatabase` | Installed | `FULLY OFFLINE` (real Android SQLite in-memory) | `FULLY OFFLINE` | SQLite 3 SQL engine | `ATTACH DATABASE` blocked & 2,000-row cap for safety; errors return `stderr` + exit 1 | **PASS** (server run + error parser unit test) |
-| 19 | **Perl** | `Perl v5.38.2` | Installed | `PARTIALLY OFFLINE` (subset JS interpreter) | `FULLY OFFLINE` | Full Perl 5 stdlib via server | Standalone APK has no Perl binary | **PASS** (basic run + parser unit test) |
-| 20 | **JSON** | Native `JSON.parse` / Python `json` | Built-in | `FULLY OFFLINE` | `FULLY OFFLINE` | Full RFC 8259 | Formatter + modern V8 error line extraction | **PASS** (standalone unit test line 4) |
-| 21 | **Markdown** | Built-in live preview | Built-in | `FULLY OFFLINE` | `FULLY OFFLINE` | Core GFM subset preview | Basic regex Markdown renderer | **PASS** (built-in) |
-| + | **Lua** *(extra audited)* | `Lua 5.4.6` (`lua5.4` + `luac5.4`) | Installed *(v2.6.0)* | `NOT SUPPORTED` (no Lua in APK JS engine) | `FULLY OFFLINE` | Full Lua 5.4 stdlib via server | Not added as a 22nd UI icon to preserve existing 21-lang UI | **PASS** (run + F9 line 2 `unexpected symbol near '=='`) |
-| + | **Swift** *(extra audited)* | `swiftc` not installed | **Not Installed** | `NOT SUPPORTED` | `NOT INSTALLED` | N/A | Backend plan + diagnostic parser wired for when `swiftc` is installed | **PASS** (parser unit test line 7) |
-| + | **R** *(extra audited)* | `Rscript` not installed (apt candidate `4.3.3`) | **Not Installed** | `NOT SUPPORTED` | `NOT INSTALLED` | N/A | Backend plan + `F9 parse()` check + diagnostic parser wired | **PASS** (parser unit test line 3) |
+- **Why full native compilers are NOT embedded inside the 489 KB APK:** Genuine `arm64-v8a` native compilers (`GCC`, `OpenJDK`, `Go`, `Rust`, `.NET`, `Dart`, `PHP`, `Ruby`, `Perl`, `Lua`, `Octave`, `R`, `kotlinc`) total **1–3+ GB** and cannot execute from writable app storage or APK `assets/` on Android 10–15 (API 29–35) due to **W^X / SELinux `noexec`**.
+- **APK-Bundled Native Runtimes (zero Termux / zero server / zero internet):**
+  - `JavaScript` (Android WebView V8) — **`FULLY OFFLINE`**
+  - `HTML` (WebView renderer + built-in tag-stack `F9` checker) — **`FULLY OFFLINE`**
+  - `CSS` (WebView renderer + built-in brace/string/comment `F9` checker) — **`FULLY OFFLINE`**
+  - `JSON` (native `JSON.parse` + formatter + line extraction) — **`FULLY OFFLINE`**
+  - `Markdown` (built-in live preview) — **`FULLY OFFLINE`**
+  - `SQL` (native Android `SQLiteDatabase` in-memory + exact statement error line) — **`FULLY OFFLINE`**
+- **Separately Installed Local Native Runtime Pack (`server.py` + `setup-offline-toolchains.sh`/`.bat`):** Installed **once** locally on Termux or PC; afterward runs 100% in Airplane Mode with zero cloud APIs.
 
 ---
 
-## 3. Defects Fixed in v2.6.0
+## 2. Complete Language-Wise Verification Table (21 Catalog + Lua, Swift, R)
 
-1. **Multi-file compilation & linking (`server.py`):** C (`*.c`), C++ (`*.cpp`/`.cc`/`.cxx`), and C# (`*.cs`) now automatically detect and compile/link sibling helper files without `main()`/`Main()`. Java uses `-sourcepath` and Python sets `PYTHONPATH` to the file's directory.
-2. **Compiler flags & CLI args (`server.py`):** Safely forwarded `flags` and `args` (capped length/count, NUL-rejected) across compiled and interpreted runtimes.
-3. **Lua 5.4 installed & wired (`server.py`):** Added `lua`, `swift`, and `r` workspace dirs, extensions, execution plans, `F9` checks (`luac5.4 -p`, `Rscript parse()`, `tsc --noEmit` when available), and diagnostic parsers.
-4. **Honest error type & dirty-state handling (`app.js`):** Explicit `Error Type` (`Compilation / Syntax Error`, `Runtime Error`, `Execution Timeout`, `Toolchain Not Installed`) displayed in Compiler Log, Debug summary, console footer, and toast. Unavailable toolchains no longer falsely clear `tab.dirty`.
-5. **Undo integrity (`app.js`):** Added `pushHistory()` before `formatAstyle()` and `applyQuickFix()` so `Ctrl+Z` cleanly reverts formatting and quick-fixes.
-6. **HTML/CSS `F9` syntax checkers & local `#include "h"` (`offline-engine.js`):** Added real tag-stack HTML validator, brace/string/comment CSS validator, and recursive local `#include "..."` header inlining for the standalone C/C++ subset engine.
-7. **Honest status badges (`app.js` + `offline-engine.js` + `server.py`):** Marked TypeScript regex type-strip as `PARTIALLY OFFLINE` (`partial` badge) instead of `FULLY OFFLINE`, replaced misleading `online` badge text with `missing` (`NOT INSTALLED`), and added `FULLY OFFLINE` / `PARTIALLY OFFLINE` / `NOT INSTALLED` tooltips.
-8. **First-party offline setup scripts:** Added `setup-offline-toolchains.sh` (Termux & Debian/Ubuntu) and `setup-offline-toolchains.bat` (Windows) to install real native compilers once and run completely offline afterward.
+Exact required statuses: **`FULLY OFFLINE`** · **`PARTIALLY OFFLINE`** · **`NOT INSTALLED`** · **`NOT SUPPORTED`**.
+
+| # | Language | Actual Compiler / Runtime (VM) | Standalone APK (No Server) | Local Runtime Pack (`server.py`) | Stdlib & Features Verified | Honest Limitations | v2.7.0 Result |
+|---|---|---|---|---|---|---|---|
+| 1 | **C** | `gcc 13.3.0` (`clang 18.1.3`) | `PARTIALLY OFFLINE` (subset JS + `#include "h"`) | `FULLY OFFLINE` | `-lm`, `sqrt(144)`, multi-file linking, `-O3`/`-D` flags, unsaved `orig_dir` header lookup | Standalone subset lacks full libc/pointers/structs | **PASS** |
+| 2 | **C++** | `g++ 13.3.0` (`clang++ 18.1.3`) | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | `-std=c++20`, STL `<vector>`/`<numeric>`, multi-file linking | Standalone subset lacks STL/templates/OOP | **PASS** |
+| 3 | **Python** | `Python 3.12.16` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | `json`, `math`, `PYTHONPATH` multi-file imports, 5,000-line file, `save: false` empty buffer | Standalone subset lacks C extensions/classes | **PASS** |
+| 4 | **Java** | `OpenJDK javac/java 21.0.13` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full JDK 21 (`java.util.List.of`), `-sourcepath` multi-file | No bundled JVM in 489 KB APK | **PASS** |
+| 5 | **JavaScript** | `Node.js v22.23.5` / WebView V8 | `FULLY OFFLINE` *(APK-bundled)* | `FULLY OFFLINE` | ES2023+, clean output (`NO_COLOR=1`), bounded `F9` line check (`line 3`) | No `fs`/`child_process` inside WebView sandbox | **PASS** |
+| 6 | **TypeScript** | `Node.js v22.23.5 --experimental-strip-types` (`tsc` missing) | `PARTIALLY OFFLINE` (type-strip + V8) | `PARTIALLY OFFLINE` (no `tsc` installed) | Clean output (`NO_COLOR=1`), bounded `F9` syntax check (`line 2`) | Full static type-checking requires installing `tsc` | **PASS** |
+| 7 | **HTML** | Built-in checker + WebView | `FULLY OFFLINE` *(APK-bundled)* | `FULLY OFFLINE` | HTML5 preview + `F9` tag mismatch check | Full browser rendering | **PASS** |
+| 8 | **CSS** | Built-in checker + WebView | `FULLY OFFLINE` *(APK-bundled)* | `FULLY OFFLINE` | CSS3 preview + `F9` brace/string/comment check | No full CSS spec property linter | **PASS** |
+| 9 | **C#** | `.NET SDK 10.0.115` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | `System.Linq`, dynamic `net{major}.0` TFM (`net8.0`/`net10.0`), multi-file helpers | No .NET runtime inside APK | **PASS** |
+| 10 | **Go** | `Go 1.24.3` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full Go stdlib, flags & argv forwarded | No Go toolchain inside APK | **PASS** |
+| 11 | **Rust** | `rustc 1.100.0` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full `std`, ranges/iterators, flags & argv forwarded | Cargo crates need offline cache | **PASS** |
+| 12 | **PHP** | `PHP 8.3.6` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full PHP 8.3 CLI (`array_sum`) | No PHP binary inside APK | **PASS** |
+| 13 | **Ruby** | `Ruby 3.2.3` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full Ruby 3.2 stdlib (`(1..5).sum`) | No Ruby binary inside APK | **PASS** |
+| 14 | **Kotlin** | `kotlinc` not installed (apt only has ancient 1.3.31) | `PARTIALLY OFFLINE` (subset JS) | `NOT INSTALLED` | Honestly reports `errorType: "unavailable"` | Install modern `kotlinc` locally for JVM Kotlin | **PASS** (honest) |
+| 15 | **Bash** | `GNU bash 5.2.21` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full bash arithmetic & shell scripts | No POSIX shell inside APK | **PASS** |
+| 16 | **MATLAB / Octave** | **`GNU Octave 8.4.0`** *(installed v2.7.0!)* | `PARTIALLY OFFLINE` (basic array/disp subset) | **`FULLY OFFLINE`** | Real matrix/vector `sum(x.^2) = 30`, clean error line (`line 4`) | Octave has no pure `-c` check flag | **PASS** |
+| 17 | **Dart** | `Dart SDK 3.14.0` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full Dart SDK + `dart analyze` diagnostics | No Dart VM inside APK | **PASS** |
+| 18 | **SQL** | `SQLite 3.50.6` / Android `SQLiteDatabase` | `FULLY OFFLINE` *(APK-bundled)* | `FULLY OFFLINE` | `CREATE`/`INSERT`/`SELECT SUM`, safe string-aware `ATTACH` block, exact error line (`line 4`), `Cursor` finally-close | 2,000-row safety cap in APK | **PASS** |
+| 19 | **Perl** | `Perl v5.38.2` | `PARTIALLY OFFLINE` (subset JS) | `FULLY OFFLINE` | Full Perl 5 CLI runtime | No Perl binary inside APK | **PASS** |
+| 20 | **JSON** | Native `JSON.parse` / Python `json` | `FULLY OFFLINE` *(APK-bundled)* | `FULLY OFFLINE` | RFC 8259 validate, format, line extraction | — | **PASS** |
+| 21 | **Markdown** | Built-in live preview | `FULLY OFFLINE` *(APK-bundled)* | `FULLY OFFLINE` | Core GFM subset preview | Basic regex renderer | **PASS** |
+| + | **Lua** *(extra)* | `Lua 5.4.6` (`lua5.4` + `luac5.4`) | `NOT SUPPORTED` | `FULLY OFFLINE` | Loops, stdlib, `F9` `luac5.4 -p` exact line | Not added as 22nd UI icon to preserve layout | **PASS** |
+| + | **R** *(extra)* | **`Rscript 4.3.3`** *(installed v2.7.0!)* | `NOT SUPPORTED` | **`FULLY OFFLINE`** | `sum(1:5) = 15`, `F9` `parse()` exact **`line 2: unexpected '*'`** | Not added as UI icon to preserve layout | **PASS** |
+| + | **Swift** *(extra)* | `swiftc` not installed | `NOT SUPPORTED` | `NOT INSTALLED` | Execution plan + diagnostic parser wired | Install `swiftc` locally to enable | **NOT INSTALLED** |
 
 ---
 
-## 4. Automated Test Results Summary
+## 3. Code Review & Bug Fixes Completed in v2.7.0
 
-- **Python / JS Syntax Checks:** `py_compile server.py` + `node --check` on all 5 JS files — **6/6 PASS**.
-- **Backend E2E Suite (port `8081`):** **32/32 PASS** (after updating Lua test assertion for `luac5.4` reporting unclosed `(` at EOF line 4; explicit line-2 syntax error `local x = == 2` verified exact `line: 2, col: 1`). Includes all 16 installed native runtimes, multi-file C/C++/C#/Java/Python, compiler flags + argv, 5,000-line Python file, `save: false` disk preservation, path traversal HTTP 400, `/api/preview/raw/?lang=html`, `runtime_error` vs `compile_error`, honest `unavailable` Kotlin, 3× repeated C builds, and 8/8 diagnostic parser unit tests (`lua`, `swift`, `r`, `tsc`, `kotlin`, `matlab`, `perl`, `sql`).
-- **Offline Engine Unit Tests (Node VM):** **6/6 PASS** (`buildRuntimes` honesty across 21 langs, HTML F9 mismatch line 4, CSS F9 unclosed brace line 1, C local `#include "helper.h"`, modern V8 JSON error line 4, native JS execution).
+1. **Keyboard Reference Fidelity + Lowercase Typing ([app.js](file:///home/antigravity/codeforge-offline-ide/public/app.js)):** Removed dynamic keycap lowercasing in `syncVkbModUI()` so all **26 letter keycaps stay uppercase `Q–Z`** matching your original screenshot (`photo-20261225-200356-pp7t6z.jpg`), while typing inserts **lowercase (`a–z`)** by default (Shift/Caps switches to uppercase with highlighted modifier state).
+2. **Real GNU Octave 8.4.0 & R 4.3.3 Installed & Verified:** **18/18** local native runtimes now execute and pass end-to-end tests.
+3. **JS/TS `F9` Caller Frame Line Leak Fixed ([offline-engine.js](file:///home/antigravity/codeforge-offline-ide/public/offline-engine.js)):** Previously `new Function()` syntax errors could leak `line 1590` from the caller stack frame; now bounded and line-scanned to report exact line (`TS` line 2, `JS` line 3).
+4. **Android SQLite Hardening ([MainActivity.java](file:///home/antigravity/master-coding-android/src/com/mastercoding/offlineide/MainActivity.java)):** Added string/comment-safe `ATTACH` blocking (no longer false-positives on `'please attach file'`), exact statement starting line numbers (`SQL_ERROR_LINE:<line>:<msg>`), `Cursor` `try/finally` close, `VALUES` query support, and `getRuntimeInfo()` exposing `abi`, `sdk`, and `bundled` native runtimes.
+5. **Security & Flag Sanitization ([server.py](file:///home/antigravity/codeforge-offline-ide/server.py)):** Fixed `_safe_extra_flags()` to block `-o` (and skip its following argument token like `/tmp/evil`), `-include`, `-imacros`, `-fplugin`, `@file`, and `../` path traversal while preserving `-O2`/`-O3`/`-D`/`-Wall`.
+6. **Honest TypeScript Status & 208× Faster `/api/runtimes` ([server.py](file:///home/antigravity/codeforge-offline-ide/server.py)):** Marked TypeScript `PARTIALLY OFFLINE` when `tsc` is absent; added `_VERSION_CACHE` cutting `/api/runtimes` from `1249 ms` → **`6 ms`**; added dynamic `.NET` `TargetFramework` detection (`net8.0`..`net12.0`); fixed `save: false` empty buffers; passed `orig_dir` for unsaved C/C++/Java/Python header/import resolution; added `NO_COLOR=1` + `NODE_DISABLE_COLORS=1` to eliminate ANSI escape noise in plain-text console; cleaned stale `run_*` and `unsaved_*` build dirs at startup; cleaned Octave parse error message.
+
+---
+
+## 4. Verification Results
+
+- **Static Syntax Checks:** `py_compile server.py` + `node --check` on all 5 JS files — **PASS**.
+- **Node Unit & Keyboard Tests:** **6/6 PASS** (`keyboard_legends_uppercase_output_lowercase`, `ts_f9_syntax_error` line 2, `js_f9_syntax_error_bounded` line 3, `sql_exact_line_error` line 4, `runtime_summary_bridge`, `buildRuntimes_honesty`).
+- **Backend E2E Suite:** **18/18 installed native runtimes PASS**, `runtimes_cache_and_honesty` (`1249ms → 6ms`), `r_f9_real_error_diag` (`line 2: unexpected '*'`), `octave_clean_diag` (`line 4: Octave parse/syntax error`), `clean_javascript` & `clean_typescript` (zero ANSI codes), `flags_security_strict` (`-o /tmp/evil` skipped!), `save_false_empty_buffer`, `unsaved_c_orig_dir_header_O3` (`M=777`), `kotlin_unavailable_honest`.
 - **Android Build:** `aapt2 compile/link`, `javac --release 11 -Xlint:all -Werror`, `d8 --min-api 24`, `zipalign`, `apksigner` (v2+v3 verified), `aapt2 dump badging` — **PASS**.
 
 ## 5. Honest Remaining Limitations
 
-1. **Physical Android handset airplane-mode install test:** Cannot be executed directly inside this remote Linux VM; install the signed APK on your Android device to verify touch/handset behavior in Airplane Mode.
-2. **Not installed on test VM:** `kotlinc`, `octave`, `swiftc`, `Rscript`, and `tsc` are not installed; use `setup-offline-toolchains.sh` / `.bat` on your target Termux/PC environment to enable them offline.
-3. **Standalone APK vs full native toolchains:** Full native C/C++/Java/Go/Rust/.NET/Dart/PHP/Ruby/Perl/Lua compilation requires running `server.py` locally (Termux or PC) rather than inside the 478 KB APK sandbox.
+1. **Physical Android handset install / Airplane Mode check:** Cannot be executed inside this remote Linux VM; install the signed APK on your phone to confirm touch & Airplane Mode persistence on hardware.
+2. **Not installed on test VM:** `kotlinc` (apt only offers 2019-era `1.3.31`), `swiftc`, and `tsc`.
+3. **Standalone APK boundary:** Genuine full native C/C++/Java/Go/Rust/.NET/Dart/PHP/Ruby/Perl/Lua/Octave/R compilation still requires the one-time local runtime pack via `setup-offline-toolchains.sh`/`.bat` + `server.py` (Termux or PC) because Android `noexec` and 1–3+ GB binary sizes prevent embedding them inside a 489 KB APK.

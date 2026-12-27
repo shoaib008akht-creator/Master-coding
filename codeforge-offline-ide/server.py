@@ -104,7 +104,20 @@ def safe_public_path(rel_path: str) -> Path:
     return target
 
 
+_VERSION_CACHE: Dict[Tuple[str, float, Tuple[str, ...]], Optional[str]] = {}
+
+
 def run_version_cmd(cmd: List[str], timeout: float = 3.0) -> Optional[str]:
+    if not cmd:
+        return None
+    exe = cmd[0]
+    try:
+        mtime = os.path.getmtime(exe) if exe and os.path.exists(exe) else 0.0
+    except OSError:
+        mtime = 0.0
+    cache_key = (exe, mtime, tuple(cmd[1:]))
+    if cache_key in _VERSION_CACHE:
+        return _VERSION_CACHE[cache_key]
     try:
         proc = subprocess.run(
             cmd,
@@ -116,9 +129,11 @@ def run_version_cmd(cmd: List[str], timeout: float = 3.0) -> Optional[str]:
             errors="replace",
         )
         lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-        return lines[0] if lines else None
+        res = lines[0] if lines else None
     except Exception:
-        return None
+        res = None
+    _VERSION_CACHE[cache_key] = res
+    return res
 
 
 def find_executable(candidates: List[str]) -> Optional[str]:
@@ -147,6 +162,7 @@ def detect_runtimes() -> Dict[str, Any]:
     javac = find_executable(["javac"])
     java = find_executable(["java"])
     node = find_executable(["node"])
+    tsc = find_executable(["tsc"])
     php = find_executable(["php"])
     ruby = find_executable(["ruby"])
     go = find_executable(["go"])
@@ -176,9 +192,16 @@ def detect_runtimes() -> Dict[str, Any]:
         builtin: bool = False,
         extra_exe: Optional[str] = None,
         hint: str = "",
+        partial: bool = False,
     ) -> Dict[str, Any]:
         available = builtin or (bool(exe) and (extra_exe is None or bool(extra_exe)))
         version = "Built-in (Offline)" if builtin else (run_version_cmd([exe] + ver_args) if available and exe else None)
+        if not available:
+            mode, txt = "online", "NOT INSTALLED"
+        elif partial:
+            mode, txt = "subset", "PARTIALLY OFFLINE"
+        else:
+            mode, txt = "offline", "FULLY OFFLINE"
         return {
             "id": lang_id,
             "name": name,
@@ -188,8 +211,8 @@ def detect_runtimes() -> Dict[str, Any]:
             "stripe": stripe,
             "extensions": exts,
             "available": available,
-            "statusMode": "offline" if available else "online",
-            "statusText": "FULLY OFFLINE" if available else "NOT INSTALLED",
+            "statusMode": mode,
+            "statusText": txt,
             "executable": exe if not builtin else "builtin",
             "version": version or ("Installed" if available else "Not Installed"),
             "commandPreview": cmd_preview,
@@ -220,7 +243,7 @@ def detect_runtimes() -> Dict[str, Any]:
              "Live Offline Browser Preview", False, "H5", "#e36d45", "#e36d45", previewable=True, builtin=True),
         info("csharp", "C# Language", "C# Language", [".cs"], dotnet, ["--version"],
              "dotnet run {file}", True, "C#", "#7d4bc9", "#8c5ce0",
-             hint="Install .NET SDK 10+"),
+             hint="Install .NET SDK 8/9/10+"),
         info("go", "Go Language", "Go Language", [".go"], go, ["version"],
              "go build -o {out} {file} && ./{out}", True, "Go", "#19b5cc", "#2cc58e",
              hint="Install Go"),
@@ -237,8 +260,8 @@ def detect_runtimes() -> Dict[str, Any]:
              "kotlinc {file} -include-runtime -d {out}.jar && java -jar {out}.jar", True, "Kt", "#8b5cf6", "#ec4899", extra_exe=java,
              hint="Install Kotlin compiler (kotlinc)"),
         info("typescript", "TypeScript", "TypeScript", [".ts"], node if ts_ok else None, ["--version"],
-             "node --experimental-strip-types {file}", False, "TS", "#3178c6", "#39b980",
-             hint="Requires Node.js v22+"),
+             "tsc --noEmit && node --experimental-strip-types {file}" if tsc else "node --experimental-strip-types {file}", False, "TS", "#3178c6", "#39b980",
+             hint="Install tsc for full static type-checking; Node.js v22+ strips types", partial=not bool(tsc)),
         info("bash", "Bash Language", "Bash Language", [".sh", ".bash"], bash, ["--version"],
              "bash {file}", False, ">_", "#2e9e4f", "#39b980",
              hint="Built-in on Linux/macOS"),
@@ -682,10 +705,11 @@ def parse_diagnostics(language: str, output: str, target_rel: str, code: str = "
                 "message": clean_msg,
             })
     elif language == "matlab":
-        pat = re.compile(r"(?:parse error|error:?\s*parse error|error:?)\s*near line\s+(\d+)(?:,\s*column\s+(\d+))?[:\s]*(.+)", re.IGNORECASE)
+        pat = re.compile(r"(?:parse error|error:?\s*parse error|error:?)\s*near line\s+(\d+)(?:,\s*column\s+(\d+))?[^\n]*\n?(?:  syntax error\n)?(?:>>>\s*([^\n]+))?", re.IGNORECASE)
         for m in pat.finditer(output):
-            line_s, col_s, msg = m.groups()
+            line_s, col_s, snippet = m.groups()
             ln, cl = int(line_s), (int(col_s) if col_s else 1)
+            msg = f"syntax error near '{snippet.strip()}'" if snippet else "Octave parse/syntax error"
             wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, msg)
             items.append({
                 "file": os.path.basename(target_rel),
@@ -1027,21 +1051,48 @@ def _find_helper_sources(target: Path, exts: Tuple[str, ...], language: str) -> 
     return helpers
 
 
-def _safe_extra_flags(raw_flags: Any) -> List[str]:
+_BLOCKED_FLAG_PREFIXES = ("-plugin", "-fplugin", "-include", "-imacros", "@", "--output")
+_BLOCKED_FLAG_WITH_ARG = ("-o", "-include", "-imacros")
+
+
+def _safe_extra_flags(raw_flags: Any, is_compiler_flag: bool = False) -> List[str]:
     if not raw_flags:
         return []
     tokens = raw_flags if isinstance(raw_flags, list) else str(raw_flags).split()
     out: List[str] = []
-    for tok in tokens[:24]:
-        s = str(tok).strip()
-        if s and len(s) <= 80 and "\x00" not in s:
-            out.append(s)
+    i = 0
+    limit = min(len(tokens), 24)
+    while i < limit:
+        s = str(tokens[i]).strip()
+        i += 1
+        if not s or len(s) > 80 or "\x00" in s:
+            continue
+        if is_compiler_flag:
+            low = s.lower()
+            if s in _BLOCKED_FLAG_WITH_ARG or low in _BLOCKED_FLAG_WITH_ARG:
+                i += 1  # skip the following argument token too
+                continue
+            if s.startswith("-o") or any(low == p or low.startswith(p) for p in _BLOCKED_FLAG_PREFIXES):
+                continue
+            if ".." in s and ("/" in s or "\\" in s):
+                continue
+        out.append(s)
     return out
+
+
+def _detect_dotnet_tfm(ver: str) -> str:
+    m = re.match(r"(\d+)\.", ver or "")
+    if m:
+        major = int(m.group(1))
+        if 6 <= major <= 12:
+            return f"net{major}.0"
+    return "net8.0"
 
 
 def prepare_execution_plan(
     language: str, file_path: Path, code: str, run_id: str,
     extra_flags: Optional[List[str]] = None, prog_args: Optional[List[str]] = None,
+    orig_dir: Optional[Path] = None,
 ) -> Tuple[Optional[List[str]], Optional[List[str]], str, str, str, Optional[Path], Optional[str]]:
     """Returns (compile_cmd, run_cmd, display_cmd, exec_label, compiler_label, job_dir, err)."""
     job_dir = BUILD_DIR / f"run_{run_id[:12]}"
@@ -1050,8 +1101,11 @@ def prepare_execution_plan(
     exe_ext = ".exe" if os.name == "nt" else ""
     out_bin = job_dir / f"{stem}{exe_ext}"
     exec_label = str(file_path)
-    flags = _safe_extra_flags(extra_flags)
-    args = _safe_extra_flags(prog_args)
+    flags = _safe_extra_flags(extra_flags, is_compiler_flag=True)
+    args = _safe_extra_flags(prog_args, is_compiler_flag=False)
+    inc_dirs = [f"-I{file_path.parent}"]
+    if orig_dir and orig_dir.resolve() != file_path.parent.resolve():
+        inc_dirs.append(f"-I{orig_dir}")
 
     if language == "c":
         cc = find_executable(["gcc", "clang"])
@@ -1061,7 +1115,7 @@ def prepare_execution_plan(
         ver = run_version_cmd([cc, "--version"]) or "GCC"
         src_list = [str(file_path)] + [str(h) for h in helpers]
         return (
-            [cc, "-Wall", "-Wextra", "-O2", f"-I{file_path.parent}"] + flags + src_list + ["-o", str(out_bin), "-lm"],
+            [cc, "-Wall", "-Wextra", "-O2"] + inc_dirs + flags + src_list + ["-o", str(out_bin), "-lm"],
             [str(out_bin)] + args,
             f"{os.path.basename(cc)} -Wall -O2 {file_path.name}" + (f" (+{len(helpers)} helper)" if helpers else "") + f" -o {stem} -lm",
             f"{WORKSPACE_DIR.name}/{stem}{exe_ext or ''}",
@@ -1078,7 +1132,7 @@ def prepare_execution_plan(
         ver = run_version_cmd([cxx, "--version"]) or "G++"
         src_list = [str(file_path)] + [str(h) for h in helpers]
         return (
-            [cxx, "-std=c++20", "-Wall", "-Wextra", "-O2", f"-I{file_path.parent}"] + flags + src_list + ["-o", str(out_bin)],
+            [cxx, "-std=c++20", "-Wall", "-Wextra", "-O2"] + inc_dirs + flags + src_list + ["-o", str(out_bin)],
             [str(out_bin)] + args,
             f"{os.path.basename(cxx)} -std=c++20 -Wall -O2 {file_path.name}" + (f" (+{len(helpers)} helper)" if helpers else "") + f" -o {stem}",
             f"{WORKSPACE_DIR.name}/{stem}{exe_ext or ''}",
@@ -1105,8 +1159,9 @@ def prepare_execution_plan(
             java_src = job_dir / f"{pub_class}.java"
             java_src.write_text(code, encoding="utf-8")
         ver = run_version_cmd([javac, "-version"]) or "OpenJDK"
+        sp_dir = str(orig_dir if orig_dir and orig_dir.resolve() != file_path.parent.resolve() else file_path.parent)
         return (
-            [javac, "-encoding", "UTF-8", "-sourcepath", str(file_path.parent), "-d", str(job_dir)] + flags + [str(java_src)],
+            [javac, "-encoding", "UTF-8", "-sourcepath", sp_dir, "-d", str(job_dir)] + flags + [str(java_src)],
             [java, "-Dfile.encoding=UTF-8", "-cp", str(job_dir), fqn] + args,
             f"javac {java_src.name} && java {fqn}",
             f"java {fqn}",
@@ -1134,10 +1189,11 @@ def prepare_execution_plan(
         if not dotnet:
             return None, None, "", "", "", job_dir, ".NET SDK is not installed locally."
         ver = run_version_cmd([dotnet, "--version"]) or ".NET"
+        tfm = _detect_dotnet_tfm(ver)
         proj_name = "AppRun"
         (job_dir / f"{proj_name}.csproj").write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
-            '<OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>'
+            f'<OutputType>Exe</OutputType><TargetFramework>{tfm}</TargetFramework>'
             '<ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable>'
             '</PropertyGroup></Project>',
             encoding="utf-8",
@@ -1147,8 +1203,8 @@ def prepare_execution_plan(
             (job_dir / helper.name).write_text(helper.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8")
         return (
             [dotnet, "build", str(job_dir / f"{proj_name}.csproj"), "--nologo", "-v", "q"] + flags,
-            [dotnet, str(job_dir / "bin" / "Debug" / "net10.0" / f"{proj_name}.dll")] + args,
-            f"dotnet build {file_path.name} && dotnet run",
+            [dotnet, str(job_dir / "bin" / "Debug" / tfm / f"{proj_name}.dll")] + args,
+            f"dotnet build {file_path.name} ({tfm}) && dotnet run",
             f"dotnet {stem}.dll",
             f".NET SDK {ver} (Offline C# Compiler)",
             job_dir,
@@ -1508,19 +1564,20 @@ class IDEHandler(BaseHTTPRequestHandler):
 
         self._begin_sse()
         target = safe_workspace_path(rel_path, lang_ws or language)
+        orig_dir = target.parent
         temp_unsaved_dir: Optional[Path] = None
         if save_first:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(code, encoding="utf-8")
-        elif code:
-            # Never silently run stale file on disk when client sends unsaved code buffer!
+        elif "code" in body and code is not None:
+            # Never silently run stale file on disk when client sends unsaved code buffer (even if empty)!
             temp_unsaved_dir = BUILD_DIR / f"unsaved_{run_id[:12]}"
             temp_unsaved_dir.mkdir(parents=True, exist_ok=True)
             target = temp_unsaved_dir / Path(rel_path).name
             target.write_text(code, encoding="utf-8")
 
         compile_cmd, run_cmd, display_cmd, exec_label, compiler_label, job_dir, err = prepare_execution_plan(
-            language, target, code, run_id, extra_flags=body.get("flags"), prog_args=body.get("args")
+            language, target, code, run_id, extra_flags=body.get("flags"), prog_args=body.get("args"), orig_dir=orig_dir
         )
         if err:
             send_sse(self, "status", {"stage": "error", "runId": run_id, "command": display_cmd, "compiler": compiler_label, "execLabel": exec_label})
@@ -1535,8 +1592,15 @@ class IDEHandler(BaseHTTPRequestHandler):
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONPATH"] = str(target.parent) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        py_paths = [str(target.parent)]
+        if orig_dir.resolve() != target.parent.resolve():
+            py_paths.append(str(orig_dir))
+        if env.get("PYTHONPATH"):
+            py_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
         env["TERM"] = "xterm-256color"
+        env["NO_COLOR"] = "1"
+        env["NODE_DISABLE_COLORS"] = "1"
         env["DOTNET_NOLOGO"] = "1"
         env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
         env["NUGET_XMLDOC_MODE"] = "skip"
@@ -1591,7 +1655,7 @@ class IDEHandler(BaseHTTPRequestHandler):
                 elif language == "typescript":
                     tsc_exe = find_executable(["tsc"])
                     if tsc_exe:
-                        check_cmd = [tsc_exe, "--noEmit", "--pretty", "false", str(target)]
+                        check_cmd = [tsc_exe, "--noEmit", "--target", "es2022", "--lib", "es2022,dom", "--pretty", "false", str(target)]
                     else:
                         check_cmd = [find_executable(["node"]), "--experimental-strip-types", "--check", str(target)]
                 elif language == "lua":
@@ -1690,8 +1754,9 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    for item in BUILD_DIR.glob("run_*"):
-        shutil.rmtree(item, ignore_errors=True)
+    for pat in ("run_*", "unsaved_*"):
+        for item in BUILD_DIR.glob(pat):
+            shutil.rmtree(item, ignore_errors=True)
     server = ThreadingHTTPServer((args.host, args.port), IDEHandler)
     print(f"Master Coding Offline IDE running at http://{args.host}:{args.port}")
     sys.stdout.flush()

@@ -1578,12 +1578,33 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     else if (lang === 'css') problems = checkCssSyntax(code);
     else if (['c', 'cpp', 'java', 'csharp', 'go', 'rust', 'php', 'kotlin', 'dart'].includes(lang)) problems = checkBraceSyntax(code, lang);
     else if (['ruby', 'bash', 'matlab', 'perl'].includes(lang)) problems = checkSimpleQuotes(code);
-    else if (lang === 'javascript') {
-      try { new Function(code); } catch (e) {
-        const mLn = String(e.stack || '').match(/<anonymous>:(\d+):(\d+)/);
-        const ln = mLn ? Math.max(1, parseInt(mLn[1], 10) - 2) : 1;
-        const cl = mLn ? Math.max(1, parseInt(mLn[2], 10)) : 1;
-        problems = [{ line: ln, col: cl, severity: 'error', wrong: 'syntax', correct: 'Check line', message: e.message }];
+    else if (lang === 'javascript' || lang === 'typescript') {
+      const checkSrc = lang === 'typescript'
+        ? code
+            .replace(/^\s*interface\s+\w+\s*\{[\s\S]*?\}\s*$/gm, (m) => m.replace(/[^\n]/g, ' '))
+            .replace(/:\s*(?:string|number|boolean|any|void|unknown|[A-Z]\w*(?:\[\])?)/g, '')
+        : code;
+      const lineCount = Math.max(1, checkSrc.split('\n').length);
+      try { new Function(checkSrc); } catch (e) {
+        let ln = 1, cl = 1;
+        // Prefer error.lineNumber or non-caller <anonymous> frame within valid source line bounds
+        const stackStr = String(e.stack || '');
+        const frames = [...stackStr.matchAll(/<anonymous>:(\d+):(\d+)/g)];
+        for (const m of frames) {
+          const cand = Math.max(1, parseInt(m[1], 10) - 2);
+          if (cand <= lineCount) { ln = cand; cl = Math.max(1, parseInt(m[2], 10)); break; }
+        }
+        // Fallback: if V8 syntax error omitted body frame, scan lines to locate first failing line
+        if (ln === 1 && lineCount > 1) {
+          const srcLines = checkSrc.split('\n');
+          for (let k = 1; k <= srcLines.length; k++) {
+            try { new Function(srcLines.slice(0, k).join('\n')); }
+            catch (e2) {
+              if (e2.message === e.message) { ln = k; break; }
+            }
+          }
+        }
+        problems = [{ line: Math.min(ln, lineCount), col: cl, severity: 'error', wrong: 'syntax', correct: 'Check line', message: e.message }];
       }
     } else if (lang === 'json') {
       try { JSON.parse(code); } catch (e) {
@@ -1637,10 +1658,12 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
       else if (lang === 'json') outText = JSON.stringify(JSON.parse(code), null, 2) + '\n';
       else if (lang === 'sql' && window.MasterCodingAndroid) {
         const sqlOut = String(window.MasterCodingAndroid.runSql(code) || '');
-        if (sqlOut.startsWith('SQL_ERROR:')) {
-          const errMsg = sqlOut.slice('SQL_ERROR:'.length).trim();
-          emit('stderr', { data: `SQL Error: ${errMsg}\n` });
-          emit('problems', { items: [{ line: 1, col: 1, severity: 'error', wrong: 'SQL', correct: 'Check query', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
+        const mLineErr = sqlOut.match(/^SQL_ERROR_LINE:(\d+):\s*([\s\S]*)$/);
+        if (mLineErr || sqlOut.startsWith('SQL_ERROR:')) {
+          const errLn = mLineErr ? Math.max(1, parseInt(mLineErr[1], 10)) : 1;
+          const errMsg = mLineErr ? mLineErr[2].trim() : sqlOut.slice('SQL_ERROR:'.length).trim();
+          emit('stderr', { data: `SQL Error (line ${errLn}): ${errMsg}\n` });
+          emit('problems', { items: [{ line: errLn, col: 1, severity: 'error', wrong: 'SQL', correct: 'Check query', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
           emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
           return;
         }
@@ -1659,9 +1682,23 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     }
   }
 
+  function getRuntimeSummary() {
+    let deviceInfo = null;
+    if (window.MasterCodingAndroid && typeof window.MasterCodingAndroid.getRuntimeInfo === 'function') {
+      try { deviceInfo = JSON.parse(window.MasterCodingAndroid.getRuntimeInfo()); } catch (_) {}
+    }
+    return {
+      isAndroid: Boolean(window.MasterCodingAndroid),
+      device: deviceInfo,
+      bundledNative: ['javascript', 'html', 'css', 'json', 'markdown'].concat(window.MasterCodingAndroid ? ['sql'] : []),
+      requiresLocalToolchainForNative: ['c', 'cpp', 'python', 'java', 'typescript', 'csharp', 'go', 'rust', 'php', 'ruby', 'kotlin', 'bash', 'matlab', 'dart', 'perl', 'lua', 'swift', 'r'],
+    };
+  }
+
   window.MCOffline = {
     isStandalone: () => IS_STANDALONE && !localStorage.getItem('mc_server_url'),
     getServerBase: () => (localStorage.getItem('mc_server_url') || '').replace(/\/+$/, ''),
+    getRuntimeSummary,
     buildRuntimes,
     listFiles: (lang) => Object.keys(loadLangFS(lang)).sort().map((name) => ({ name, path: name, type: 'file', language: lang || detectLang(name) })),
     readFile: (lang, path) => { const fs = loadLangFS(lang); if (!(path in fs)) throw new Error('File not found'); return { path, name: path.split('/').pop(), lang, language: lang, content: fs[path] }; },

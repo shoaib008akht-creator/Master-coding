@@ -1525,11 +1525,6 @@
     if (state.vkbShift) mods.push('SHIFT');
     if (state.vkbCaps) mods.push('CAPS');
     el.vkbModBadge.textContent = mods.join(' + ');
-    const upper = state.vkbShift !== state.vkbCaps;
-    el.vkb.querySelectorAll('.mc-key[data-k]').forEach((b) => {
-      const k = b.dataset.k;
-      if (/^[a-z]$/.test(k)) b.textContent = upper ? k.toUpperCase() : k;
-    });
     syncKeyboardInputMode();
   }
 
