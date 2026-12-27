@@ -69,6 +69,7 @@ VALID_LANG_DIRS = {
     "c", "cpp", "python", "java", "javascript", "html", "csharp", "go",
     "rust", "php", "ruby", "kotlin", "typescript", "bash", "matlab",
     "dart", "css", "sql", "perl", "json", "markdown", "plaintext",
+    "lua", "swift", "r",
 }
 
 
@@ -188,7 +189,7 @@ def detect_runtimes() -> Dict[str, Any]:
             "extensions": exts,
             "available": available,
             "statusMode": "offline" if available else "online",
-            "statusText": "offline" if available else "not installed",
+            "statusText": "FULLY OFFLINE" if available else "NOT INSTALLED",
             "executable": exe if not builtin else "builtin",
             "version": version or ("Installed" if available else "Not Installed"),
             "commandPreview": cmd_preview,
@@ -261,12 +262,26 @@ def detect_runtimes() -> Dict[str, Any]:
              "Live Markdown Preview", False, "MD", "#64748b", "#64748b", previewable=True, builtin=True),
     ]
 
+    # Audit extra requested languages without modifying existing 21-language UI list
+    lua_exe = find_executable(["lua5.4", "lua", "luajit"])
+    swift_exe = find_executable(["swiftc", "swift"])
+    r_exe = find_executable(["Rscript"])
+    tsc_exe = find_executable(["tsc"])
+    extra_runtimes = [
+        {"id": "lua", "name": "Lua", "installed": bool(lua_exe), "status": "FULLY OFFLINE" if lua_exe else "NOT INSTALLED", "executable": lua_exe, "version": run_version_cmd([lua_exe, "-v"]) if lua_exe else None},
+        {"id": "swift", "name": "Swift", "installed": bool(swift_exe), "status": "FULLY OFFLINE" if swift_exe else "NOT INSTALLED", "executable": swift_exe, "version": run_version_cmd([swift_exe, "--version"]) if swift_exe else None},
+        {"id": "r", "name": "R", "installed": bool(r_exe), "status": "FULLY OFFLINE" if r_exe else "NOT INSTALLED", "executable": r_exe, "version": run_version_cmd([r_exe, "--version"]) if r_exe else None},
+        {"id": "tsc", "name": "TypeScript Compiler (tsc)", "installed": bool(tsc_exe), "status": "FULLY OFFLINE" if tsc_exe else "NOT INSTALLED", "executable": tsc_exe, "version": run_version_cmd([tsc_exe, "--version"]) if tsc_exe else None},
+    ]
+
     return {
         "platform": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine(),
         "python": sys.version.split()[0],
         "hasPty": HAS_PTY,
         "workspace": str(WORKSPACE_DIR),
         "languages": langs,
+        "extraRuntimes": extra_runtimes,
     }
 
 
@@ -292,6 +307,9 @@ EXT_TO_LANG: Dict[str, str] = {
     ".pl": "perl",
     ".json": "json",
     ".md": "markdown", ".markdown": "markdown",
+    ".lua": "lua",
+    ".swift": "swift",
+    ".r": "r",
     ".txt": "plaintext",
 }
 
@@ -566,23 +584,40 @@ def parse_diagnostics(language: str, output: str, target_rel: str, code: str = "
                     "message": clean_msg,
                 })
     elif language in {"javascript", "typescript"}:
-        pat = re.compile(r"([^\s():]+\.(?:js|mjs|cjs|ts)):(\d+)(?::(\d+))?", re.MULTILINE)
-        m = pat.search(output)
-        if m:
-            fpath, line_s, col_s = m.groups()
-            ln, cl = int(line_s), int(col_s) if col_s else 1
-            err_line = next((ln_s.strip() for ln_s in output.splitlines() if re.search(r"(Error|SyntaxError|TypeError|ReferenceError):", ln_s)), "Syntax/Runtime Error")
-            wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, err_line)
-            items.append({
-                "file": os.path.basename(fpath),
-                "path": target_rel,
-                "line": ln,
-                "col": cl,
-                "severity": "error",
-                "wrong": wrong,
-                "correct": correct,
-                "message": clean_msg,
-            })
+        if language == "typescript":
+            pat_tsc = re.compile(r"^(.+?\.tsx?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$", re.MULTILINE)
+            for m in pat_tsc.finditer(output):
+                fpath, line_s, col_s, sev, code_id, msg = m.groups()
+                ln, cl = int(line_s), int(col_s)
+                wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, f"{code_id}: {msg}")
+                items.append({
+                    "file": os.path.basename(fpath),
+                    "path": target_rel,
+                    "line": ln,
+                    "col": cl,
+                    "severity": sev,
+                    "wrong": wrong,
+                    "correct": correct,
+                    "message": clean_msg,
+                })
+        if not items:
+            pat = re.compile(r"([^\s():]+\.(?:js|mjs|cjs|ts)):(\d+)(?::(\d+))?", re.MULTILINE)
+            m = pat.search(output)
+            if m:
+                fpath, line_s, col_s = m.groups()
+                ln, cl = int(line_s), int(col_s) if col_s else 1
+                err_line = next((ln_s.strip() for ln_s in output.splitlines() if re.search(r"(Error|SyntaxError|TypeError|ReferenceError):", ln_s)), "Syntax/Runtime Error")
+                wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, err_line)
+                items.append({
+                    "file": os.path.basename(fpath),
+                    "path": target_rel,
+                    "line": ln,
+                    "col": cl,
+                    "severity": "error",
+                    "wrong": wrong,
+                    "correct": correct,
+                    "message": clean_msg,
+                })
     elif language == "bash":
         pat = re.compile(r"^.+?: line (\d+):\s*(.+)$", re.MULTILINE)
         for m in pat.finditer(output):
@@ -651,6 +686,57 @@ def parse_diagnostics(language: str, output: str, target_rel: str, code: str = "
         for m in pat.finditer(output):
             line_s, col_s, msg = m.groups()
             ln, cl = int(line_s), (int(col_s) if col_s else 1)
+            wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, msg)
+            items.append({
+                "file": os.path.basename(target_rel),
+                "path": target_rel,
+                "line": ln,
+                "col": cl,
+                "severity": "error",
+                "wrong": wrong,
+                "correct": correct,
+                "message": clean_msg,
+            })
+    elif language == "lua":
+        pat = re.compile(r"(?:lua[\d.]*|luac[\d.]*):\s*(.+?\.lua):(\d+):\s*(.+)$|^(.+?\.lua):(\d+):\s*(.+)$", re.MULTILINE)
+        for m in pat.finditer(output):
+            fpath = m.group(1) or m.group(4)
+            ln = int(m.group(2) or m.group(5))
+            msg = m.group(3) or m.group(6)
+            wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, 1, msg)
+            items.append({
+                "file": os.path.basename(fpath),
+                "path": target_rel,
+                "line": ln,
+                "col": 1,
+                "severity": "error",
+                "wrong": wrong,
+                "correct": correct,
+                "message": clean_msg,
+            })
+    elif language == "swift":
+        pat = re.compile(r"^(.+?\.swift):(\d+):(\d+):\s*(error|warning):\s*(.+)$", re.MULTILINE)
+        for m in pat.finditer(output):
+            fpath, line_s, col_s, sev, msg = m.groups()
+            ln, cl = int(line_s), int(col_s)
+            wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, msg)
+            items.append({
+                "file": os.path.basename(fpath),
+                "path": target_rel,
+                "line": ln,
+                "col": cl,
+                "severity": sev,
+                "wrong": wrong,
+                "correct": correct,
+                "message": clean_msg,
+            })
+    elif language == "r":
+        pat = re.compile(r"Error(?: in [^:]+)?:\s*(?:.+?:)?(\d+):(\d+):\s*(.+)|Error(?: in [^:]+)?:\s*(.+)", re.MULTILINE)
+        for m in pat.finditer(output):
+            if m.group(1):
+                ln, cl, msg = int(m.group(1)), int(m.group(2)), m.group(3)
+            else:
+                ln, cl, msg = 1, 1, m.group(4)
             wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, msg)
             items.append({
                 "file": os.path.basename(target_rel),
@@ -911,8 +997,51 @@ def stream_subprocess(
     return int(exit_code if exit_code is not None else -1), timed_out, killed, int((time.monotonic() - start_t) * 1000)
 
 
+def _has_main_entry(text: str, language: str) -> bool:
+    stripped = re.sub(r"//.*$", "", text, flags=re.MULTILINE)
+    stripped = re.sub(r"/\*[\s\S]*?\*/", "", stripped)
+    if language in {"c", "cpp"}:
+        return bool(re.search(r"\b(?:int|void)\s+main\s*\(", stripped))
+    if language == "csharp":
+        return bool(re.search(r"\bstatic\s+(?:async\s+)?(?:void|int|Task(?:<int>)?)\s+Main\s*\(", stripped))
+    return False
+
+
+def _find_helper_sources(target: Path, exts: Tuple[str, ...], language: str) -> List[Path]:
+    """Find sibling helper source files without main() so multi-file C/C++/C# projects link automatically."""
+    helpers: List[Path] = []
+    try:
+        for p in sorted(target.parent.iterdir()):
+            if not p.is_file() or p.resolve() == target.resolve():
+                continue
+            if p.suffix.lower() not in exts:
+                continue
+            try:
+                content = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if not _has_main_entry(content, language):
+                helpers.append(p)
+    except OSError:
+        pass
+    return helpers
+
+
+def _safe_extra_flags(raw_flags: Any) -> List[str]:
+    if not raw_flags:
+        return []
+    tokens = raw_flags if isinstance(raw_flags, list) else str(raw_flags).split()
+    out: List[str] = []
+    for tok in tokens[:24]:
+        s = str(tok).strip()
+        if s and len(s) <= 80 and "\x00" not in s:
+            out.append(s)
+    return out
+
+
 def prepare_execution_plan(
-    language: str, file_path: Path, code: str, run_id: str
+    language: str, file_path: Path, code: str, run_id: str,
+    extra_flags: Optional[List[str]] = None, prog_args: Optional[List[str]] = None,
 ) -> Tuple[Optional[List[str]], Optional[List[str]], str, str, str, Optional[Path], Optional[str]]:
     """Returns (compile_cmd, run_cmd, display_cmd, exec_label, compiler_label, job_dir, err)."""
     job_dir = BUILD_DIR / f"run_{run_id[:12]}"
@@ -921,16 +1050,20 @@ def prepare_execution_plan(
     exe_ext = ".exe" if os.name == "nt" else ""
     out_bin = job_dir / f"{stem}{exe_ext}"
     exec_label = str(file_path)
+    flags = _safe_extra_flags(extra_flags)
+    args = _safe_extra_flags(prog_args)
 
     if language == "c":
         cc = find_executable(["gcc", "clang"])
         if not cc:
             return None, None, "", "", "", job_dir, "GCC/Clang compiler is not installed locally."
+        helpers = _find_helper_sources(file_path, (".c",), "c")
         ver = run_version_cmd([cc, "--version"]) or "GCC"
+        src_list = [str(file_path)] + [str(h) for h in helpers]
         return (
-            [cc, "-Wall", "-Wextra", "-O2", f"-I{file_path.parent}", str(file_path), "-o", str(out_bin), "-lm"],
-            [str(out_bin)],
-            f"{os.path.basename(cc)} -Wall -O2 {file_path.name} -o {stem} -lm",
+            [cc, "-Wall", "-Wextra", "-O2", f"-I{file_path.parent}"] + flags + src_list + ["-o", str(out_bin), "-lm"],
+            [str(out_bin)] + args,
+            f"{os.path.basename(cc)} -Wall -O2 {file_path.name}" + (f" (+{len(helpers)} helper)" if helpers else "") + f" -o {stem} -lm",
             f"{WORKSPACE_DIR.name}/{stem}{exe_ext or ''}",
             f"{ver} (Real Local Offline Compiler)",
             job_dir,
@@ -941,11 +1074,13 @@ def prepare_execution_plan(
         cxx = find_executable(["g++", "clang++"])
         if not cxx:
             return None, None, "", "", "", job_dir, "G++/Clang++ compiler is not installed locally."
+        helpers = _find_helper_sources(file_path, (".cpp", ".cc", ".cxx"), "cpp")
         ver = run_version_cmd([cxx, "--version"]) or "G++"
+        src_list = [str(file_path)] + [str(h) for h in helpers]
         return (
-            [cxx, "-std=c++20", "-Wall", "-Wextra", "-O2", f"-I{file_path.parent}", str(file_path), "-o", str(out_bin)],
-            [str(out_bin)],
-            f"{os.path.basename(cxx)} -std=c++20 -Wall -O2 {file_path.name} -o {stem}",
+            [cxx, "-std=c++20", "-Wall", "-Wextra", "-O2", f"-I{file_path.parent}"] + flags + src_list + ["-o", str(out_bin)],
+            [str(out_bin)] + args,
+            f"{os.path.basename(cxx)} -std=c++20 -Wall -O2 {file_path.name}" + (f" (+{len(helpers)} helper)" if helpers else "") + f" -o {stem}",
             f"{WORKSPACE_DIR.name}/{stem}{exe_ext or ''}",
             f"{ver} (Real Local Offline Compiler)",
             job_dir,
@@ -957,7 +1092,7 @@ def prepare_execution_plan(
         if not py:
             return None, None, "", "", "", job_dir, "Python 3 is not installed locally."
         ver = run_version_cmd([py, "--version"]) or "Python 3"
-        return None, [py, "-u", str(file_path)], f"python3 -u {file_path.name}", exec_label, f"{ver} (Offline Interpreter)", job_dir, None
+        return None, [py, "-u", str(file_path)] + args, f"python3 -u {file_path.name}", exec_label, f"{ver} (Offline Interpreter)", job_dir, None
 
     if language == "java":
         javac = find_executable(["javac"])
@@ -971,8 +1106,8 @@ def prepare_execution_plan(
             java_src.write_text(code, encoding="utf-8")
         ver = run_version_cmd([javac, "-version"]) or "OpenJDK"
         return (
-            [javac, "-encoding", "UTF-8", "-sourcepath", str(file_path.parent), "-d", str(job_dir), str(java_src)],
-            [java, "-Dfile.encoding=UTF-8", "-cp", str(job_dir), fqn],
+            [javac, "-encoding", "UTF-8", "-sourcepath", str(file_path.parent), "-d", str(job_dir)] + flags + [str(java_src)],
+            [java, "-Dfile.encoding=UTF-8", "-cp", str(job_dir), fqn] + args,
             f"javac {java_src.name} && java {fqn}",
             f"java {fqn}",
             f"{ver} (Real Local JVM Offline)",
@@ -985,21 +1120,20 @@ def prepare_execution_plan(
         if not node:
             return None, None, "", "", "", job_dir, "Node.js is not installed locally."
         ver = run_version_cmd([node, "--version"]) or "Node.js"
-        return None, [node, str(file_path)], f"node {file_path.name}", exec_label, f"Node.js {ver} (Offline Runtime)", job_dir, None
+        return None, [node, str(file_path)] + args, f"node {file_path.name}", exec_label, f"Node.js {ver} (Offline Runtime)", job_dir, None
 
     if language == "typescript":
         node = find_executable(["node"])
         if not check_node_strip_types(node):
             return None, None, "", "", "", job_dir, "Node.js v22+ is required for offline TypeScript."
         ver = run_version_cmd([node, "--version"]) or "Node.js 22"
-        return None, [node, "--experimental-strip-types", str(file_path)], f"node --experimental-strip-types {file_path.name}", exec_label, f"Node.js {ver} TypeScript Strip-Types (Offline)", job_dir, None
+        return None, [node, "--experimental-strip-types", str(file_path)] + args, f"node --experimental-strip-types {file_path.name}", exec_label, f"Node.js {ver} TypeScript Strip-Types (Offline)", job_dir, None
 
     if language == "csharp":
         dotnet = find_executable(["dotnet"])
         if not dotnet:
             return None, None, "", "", "", job_dir, ".NET SDK is not installed locally."
         ver = run_version_cmd([dotnet, "--version"]) or ".NET"
-        # Use standard .csproj inside job_dir (offline-safe, zero NuGet downloads)
         proj_name = "AppRun"
         (job_dir / f"{proj_name}.csproj").write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
@@ -1009,9 +1143,11 @@ def prepare_execution_plan(
             encoding="utf-8",
         )
         (job_dir / "Program.cs").write_text(code, encoding="utf-8")
+        for helper in _find_helper_sources(file_path, (".cs",), "csharp"):
+            (job_dir / helper.name).write_text(helper.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8")
         return (
-            [dotnet, "build", str(job_dir / f"{proj_name}.csproj"), "--nologo", "-v", "q"],
-            [dotnet, str(job_dir / "bin" / "Debug" / "net10.0" / f"{proj_name}.dll")],
+            [dotnet, "build", str(job_dir / f"{proj_name}.csproj"), "--nologo", "-v", "q"] + flags,
+            [dotnet, str(job_dir / "bin" / "Debug" / "net10.0" / f"{proj_name}.dll")] + args,
             f"dotnet build {file_path.name} && dotnet run",
             f"dotnet {stem}.dll",
             f".NET SDK {ver} (Offline C# Compiler)",
@@ -1019,33 +1155,54 @@ def prepare_execution_plan(
             None,
         )
 
+    if language == "lua":
+        lua = find_executable(["lua5.4", "lua", "luajit"])
+        if not lua:
+            return None, None, "", "", "", job_dir, "Lua interpreter is not installed locally."
+        ver = run_version_cmd([lua, "-v"]) or "Lua"
+        return None, [lua, str(file_path)] + args, f"{os.path.basename(lua)} {file_path.name}", exec_label, f"{ver} (Offline Runtime)", job_dir, None
+
+    if language == "swift":
+        swiftc = find_executable(["swiftc"])
+        if not swiftc:
+            return None, None, "", "", "", job_dir, "Swift compiler (swiftc) is not installed locally."
+        ver = run_version_cmd([swiftc, "--version"]) or "Swift"
+        return [swiftc, str(file_path)] + flags + ["-o", str(out_bin)], [str(out_bin)] + args, f"swiftc {file_path.name} -o {stem}", f"{WORKSPACE_DIR.name}/{stem}", f"{ver} (Offline Compiler)", job_dir, None
+
+    if language == "r":
+        rscript = find_executable(["Rscript"])
+        if not rscript:
+            return None, None, "", "", "", job_dir, "Rscript is not installed locally."
+        ver = run_version_cmd([rscript, "--version"]) or "R"
+        return None, [rscript, str(file_path)] + args, f"Rscript {file_path.name}", exec_label, f"{ver} (Offline Runtime)", job_dir, None
+
     if language == "go":
         go = find_executable(["go"])
         if not go:
             return None, None, "", "", "", job_dir, "Go compiler is not installed locally."
         ver = run_version_cmd([go, "version"]) or "Go"
-        return [go, "build", "-o", str(out_bin), str(file_path)], [str(out_bin)], f"go build -o {stem} {file_path.name}", f"{WORKSPACE_DIR.name}/{stem}", f"{ver} (Offline Compiler)", job_dir, None
+        return [go, "build"] + flags + ["-o", str(out_bin), str(file_path)], [str(out_bin)] + args, f"go build -o {stem} {file_path.name}", f"{WORKSPACE_DIR.name}/{stem}", f"{ver} (Offline Compiler)", job_dir, None
 
     if language == "rust":
         rustc = find_executable(["rustc"])
         if not rustc:
             return None, None, "", "", "", job_dir, "Rust (rustc) is not installed locally."
         ver = run_version_cmd([rustc, "--version"]) or "rustc"
-        return [rustc, "-O", str(file_path), "-o", str(out_bin)], [str(out_bin)], f"rustc -O {file_path.name} -o {stem}", f"{WORKSPACE_DIR.name}/{stem}", f"{ver} (Offline Compiler)", job_dir, None
+        return [rustc, "-O"] + flags + [str(file_path), "-o", str(out_bin)], [str(out_bin)] + args, f"rustc -O {file_path.name} -o {stem}", f"{WORKSPACE_DIR.name}/{stem}", f"{ver} (Offline Compiler)", job_dir, None
 
     if language == "php":
         php = find_executable(["php"])
         if not php:
             return None, None, "", "", "", job_dir, "PHP CLI is not installed locally."
         ver = run_version_cmd([php, "--version"]) or "PHP"
-        return None, [php, str(file_path)], f"php {file_path.name}", exec_label, f"{ver} (Offline Runtime)", job_dir, None
+        return None, [php, str(file_path)] + args, f"php {file_path.name}", exec_label, f"{ver} (Offline Runtime)", job_dir, None
 
     if language == "ruby":
         ruby = find_executable(["ruby"])
         if not ruby:
             return None, None, "", "", "", job_dir, "Ruby is not installed locally."
         ver = run_version_cmd([ruby, "--version"]) or "Ruby"
-        return None, [ruby, str(file_path)], f"ruby {file_path.name}", exec_label, f"{ver} (Offline Runtime)", job_dir, None
+        return None, [ruby, str(file_path)] + args, f"ruby {file_path.name}", exec_label, f"{ver} (Offline Runtime)", job_dir, None
 
     if language == "kotlin":
         kotlinc = find_executable(["kotlinc"])
@@ -1053,34 +1210,34 @@ def prepare_execution_plan(
         if not kotlinc or not java:
             return None, None, "", "", "", job_dir, "Kotlin compiler (kotlinc) is not installed on this machine."
         jar = job_dir / f"{stem}.jar"
-        return [kotlinc, str(file_path), "-include-runtime", "-d", str(jar)], [java, "-jar", str(jar)], f"kotlinc {file_path.name} && java -jar {stem}.jar", f"java -jar {stem}.jar", "Kotlin Compiler (Offline)", job_dir, None
+        return [kotlinc] + flags + [str(file_path), "-include-runtime", "-d", str(jar)], [java, "-jar", str(jar)] + args, f"kotlinc {file_path.name} && java -jar {stem}.jar", f"java -jar {stem}.jar", "Kotlin Compiler (Offline)", job_dir, None
 
     if language == "bash":
         bash = find_executable(["bash", "sh"])
         if not bash:
             return None, None, "", "", "", job_dir, "Bash shell is not available."
         ver = run_version_cmd([bash, "--version"]) or "Bash"
-        return None, [bash, str(file_path)], f"bash {file_path.name}", exec_label, f"{ver} (Offline Shell)", job_dir, None
+        return None, [bash, str(file_path)] + args, f"bash {file_path.name}", exec_label, f"{ver} (Offline Shell)", job_dir, None
 
     if language == "matlab":
         octave = find_executable(["octave"])
         if not octave:
             return None, None, "", "", "", job_dir, "GNU Octave (MATLAB-compatible offline runner) is not installed on this machine."
         ver = run_version_cmd([octave, "--version"]) or "Octave"
-        return None, [octave, "--no-gui", "--quiet", str(file_path)], f"octave --no-gui {file_path.name}", exec_label, f"{ver} (Offline)", job_dir, None
+        return None, [octave, "--no-gui", "--quiet", str(file_path)] + args, f"octave --no-gui {file_path.name}", exec_label, f"{ver} (Offline)", job_dir, None
 
     if language == "dart":
         dart = find_executable(["dart"])
         if not dart:
             return None, None, "", "", "", job_dir, "Dart SDK is not installed locally."
         ver = run_version_cmd([dart, "--version"]) or "Dart"
-        return None, [dart, "run", str(file_path)], f"dart run {file_path.name}", exec_label, f"{ver} (Offline)", job_dir, None
+        return None, [dart, "run", str(file_path)] + args, f"dart run {file_path.name}", exec_label, f"{ver} (Offline)", job_dir, None
 
     if language == "perl":
         perl = find_executable(["perl"])
         if not perl:
             return None, None, "", "", "", job_dir, "Perl is not installed locally."
-        return None, [perl, str(file_path)], f"perl {file_path.name}", exec_label, "Perl (Offline Runtime)", job_dir, None
+        return None, [perl, str(file_path)] + args, f"perl {file_path.name}", exec_label, "Perl (Offline Runtime)", job_dir, None
 
     if language == "sql":
         sqlite3 = find_executable(["sqlite3"])
@@ -1217,7 +1374,8 @@ class IDEHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/preview/raw/"):
                 rel = urllib.parse.unquote(path[len("/api/preview/raw/"):])
-                self._serve_file(safe_workspace_path(rel))
+                lang = qs.get("lang", [""])[0] or None
+                self._serve_file(safe_workspace_path(rel, lang))
                 return
             static_target = safe_public_path(path)
             if static_target.is_dir():
@@ -1362,7 +1520,7 @@ class IDEHandler(BaseHTTPRequestHandler):
             target.write_text(code, encoding="utf-8")
 
         compile_cmd, run_cmd, display_cmd, exec_label, compiler_label, job_dir, err = prepare_execution_plan(
-            language, target, code, run_id
+            language, target, code, run_id, extra_flags=body.get("flags"), prog_args=body.get("args")
         )
         if err:
             send_sse(self, "status", {"stage": "error", "runId": run_id, "command": display_cmd, "compiler": compiler_label, "execLabel": exec_label})
@@ -1377,6 +1535,7 @@ class IDEHandler(BaseHTTPRequestHandler):
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONPATH"] = str(target.parent) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env["TERM"] = "xterm-256color"
         env["DOTNET_NOLOGO"] = "1"
         env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
@@ -1430,7 +1589,22 @@ class IDEHandler(BaseHTTPRequestHandler):
                 elif language == "javascript":
                     check_cmd = [find_executable(["node"]), "--check", str(target)]
                 elif language == "typescript":
-                    check_cmd = [find_executable(["node"]), "--experimental-strip-types", "--check", str(target)]
+                    tsc_exe = find_executable(["tsc"])
+                    if tsc_exe:
+                        check_cmd = [tsc_exe, "--noEmit", "--pretty", "false", str(target)]
+                    else:
+                        check_cmd = [find_executable(["node"]), "--experimental-strip-types", "--check", str(target)]
+                elif language == "lua":
+                    luac_exe = find_executable(["luac5.4", "luac"])
+                    lua_exe = find_executable(["lua5.4", "lua", "luajit"])
+                    if luac_exe:
+                        check_cmd = [luac_exe, "-p", str(target)]
+                    elif lua_exe:
+                        check_cmd = [lua_exe, "-e", "local f,e=loadfile(arg[1]); if not f then io.stderr:write(tostring(e)..'\\n'); os.exit(1) end", str(target)]
+                elif language == "r":
+                    r_exe = find_executable(["Rscript"])
+                    if r_exe:
+                        check_cmd = [r_exe, "-e", "parse(commandArgs(TRUE)[1])", str(target)]
                 elif language == "ruby":
                     check_cmd = [find_executable(["ruby"]), "-c", str(target)]
                 elif language == "bash":

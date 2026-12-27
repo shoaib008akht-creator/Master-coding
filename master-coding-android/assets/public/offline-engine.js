@@ -270,8 +270,21 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     return problems;
   }
 
-  // ---------- Upgraded Offline C / C++ Interpreter (functions, recursion, arrays, enums, #define, if/else if/else, switch, for/while/do-while, break/continue, printf/scanf, cout/cin) ----------
-  function runSimpleC(code, stdinText) {
+  // ---------- Upgraded Offline C / C++ Interpreter (functions, recursion, arrays, enums, #define, local #include, if/else if/else, switch, for/while/do-while, break/continue, printf/scanf, cout/cin) ----------
+  function inlineLocalHeaders(code, lang, depth = 0, seen = new Set()) {
+    if (depth > 4) return code;
+    const fs = loadLangFS(lang || 'c');
+    return code.replace(/^[ \t]*#include[ \t]+"([^"]+)"[ \t]*$/gm, (full, incPath) => {
+      const key = incPath.trim().replace(/^\.\//, '');
+      if (seen.has(key)) return '';
+      const headerContent = fs[key] || fs[key.split('/').pop()];
+      if (typeof headerContent !== 'string') return full;
+      seen.add(key);
+      return '\n' + inlineLocalHeaders(headerContent, lang, depth + 1, seen) + '\n';
+    });
+  }
+
+  function runSimpleC(code, stdinText, lang = 'c') {
     const out = [];
     const globalEnv = {};
     const funcs = {};
@@ -283,8 +296,10 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     const CONTROL_CONT = { __ctrl: 'continue' };
     const makeReturn = (val) => ({ __ctrl: 'return', val });
 
+    // Inline local project headers (e.g. #include "helper.h") before stripping directives
+    const expanded = inlineLocalHeaders(code, lang);
     // Strip comments cleanly (string-safe)
-    const clean = stripCLikeComments(code);
+    const clean = stripCLikeComments(expanded);
 
     // Parse #define constants
     const withoutDefines = clean.replace(/^[ \t]*#define[ \t]+([a-zA-Z_]\w*)[ \t]+(.+)$/gm, (_, name, val) => {
@@ -1409,14 +1424,123 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     return problems;
   }
 
+  function checkHtmlSyntax(code) {
+    const problems = [];
+    const voidTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+    const lines = code.split('\n');
+    const stack = [];
+    let inComment = false;
+    let inRawTag = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const ln = i + 1;
+      let idx = 0;
+      while (idx < line.length) {
+        if (inComment) {
+          const endC = line.indexOf('-->', idx);
+          if (endC === -1) break;
+          inComment = false; idx = endC + 3; continue;
+        }
+        if (inRawTag) {
+          const reClose = new RegExp(`</\\s*${inRawTag}\\s*>`, 'i');
+          const mC = reClose.exec(line.slice(idx));
+          if (!mC) break;
+          inRawTag = null;
+          const openIdx = stack.map((s) => s.tag).lastIndexOf(mC[0].match(/\w+/)[0].toLowerCase());
+          if (openIdx !== -1) stack.splice(openIdx, 1);
+          idx += mC.index + mC[0].length;
+          continue;
+        }
+        const lt = line.indexOf('<', idx);
+        if (lt === -1) break;
+        if (line.startsWith('<!--', lt)) { inComment = true; idx = lt + 4; continue; }
+        if (line.startsWith('<!', lt) || line.startsWith('<?', lt)) {
+          const gt = line.indexOf('>', lt);
+          idx = gt === -1 ? line.length : gt + 1;
+          continue;
+        }
+        const gt = line.indexOf('>', lt);
+        if (gt === -1) {
+          problems.push({ line: ln, col: lt + 1, severity: 'error', wrong: line.slice(lt).trim(), correct: '>', message: 'Unclosed HTML tag — missing ">"' });
+          break;
+        }
+        const inside = line.slice(lt + 1, gt).trim();
+        idx = gt + 1;
+        if (!inside) continue;
+        const mClose = inside.match(/^\/\s*([a-zA-Z][\w-]*)/);
+        if (mClose) {
+          const tag = mClose[1].toLowerCase();
+          if (voidTags.has(tag)) continue;
+          if (!stack.length) {
+            problems.push({ line: ln, col: lt + 1, severity: 'error', wrong: `</${tag}>`, correct: '', message: `Unexpected closing tag </${tag}> with no matching opening tag` });
+          } else if (stack[stack.length - 1].tag !== tag) {
+            const top = stack[stack.length - 1];
+            problems.push({ line: ln, col: lt + 1, severity: 'error', wrong: `</${tag}>`, correct: `</${top.tag}>`, message: `Mismatched closing tag </${tag}> — expected </${top.tag}> (opened on line ${top.ln})` });
+            const matchIdx = stack.map((s) => s.tag).lastIndexOf(tag);
+            if (matchIdx !== -1) stack.splice(matchIdx, 1);
+          } else {
+            stack.pop();
+          }
+          continue;
+        }
+        const mOpen = inside.match(/^([a-zA-Z][\w-]*)/);
+        if (mOpen) {
+          const tag = mOpen[1].toLowerCase();
+          const selfClosing = inside.endsWith('/') || voidTags.has(tag);
+          if (!selfClosing) {
+            stack.push({ tag, ln, col: lt + 1 });
+            if (tag === 'script' || tag === 'style') inRawTag = tag;
+          }
+        }
+      }
+    }
+    if (inComment) problems.push({ line: lines.length, col: 1, severity: 'error', wrong: '<!--', correct: '-->', message: 'Unclosed HTML comment' });
+    stack.forEach((op) => {
+      problems.push({ line: op.ln, col: op.col, severity: 'error', wrong: `<${op.tag}>`, correct: `</${op.tag}>`, message: `Unclosed <${op.tag}> tag — missing </${op.tag}>` });
+    });
+    return problems;
+  }
+
+  function checkCssSyntax(code) {
+    const problems = [];
+    const lines = code.split('\n');
+    const stack = [];
+    let inComment = false;
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const ln = i + 1;
+      let q = null;
+      for (let c = 0; c < raw.length; c++) {
+        const ch = raw[c], nx = raw[c + 1] || '';
+        if (inComment) { if (ch === '*' && nx === '/') { inComment = false; c++; } continue; }
+        if (q) { if (ch === '\\') { c++; continue; } if (ch === q) q = null; continue; }
+        if (ch === '/' && nx === '*') { inComment = true; c++; continue; }
+        if (ch === '"' || ch === "'") { q = ch; continue; }
+        if (ch === '{') stack.push({ ch, ln, col: c + 1 });
+        else if (ch === '}') {
+          if (!stack.length) problems.push({ line: ln, col: c + 1, severity: 'error', wrong: '}', correct: '', message: "Unexpected '}' — no matching '{'" });
+          else stack.pop();
+        }
+      }
+      if (q) problems.push({ line: ln, col: raw.lastIndexOf(q) + 1, severity: 'error', wrong: raw.trim().slice(-10), correct: raw.trim().slice(-10) + q, message: `Unclosed CSS string (${q})` });
+    }
+    if (inComment) problems.push({ line: lines.length, col: 1, severity: 'error', wrong: '/*', correct: '*/', message: 'Unclosed CSS comment' });
+    stack.forEach((op) => {
+      problems.push({ line: op.ln, col: op.col, severity: 'error', wrong: '{', correct: '}', message: "Unclosed CSS rule block — missing '}'" });
+    });
+    return problems;
+  }
+
   // ---------- Public API (called by app.js when standalone) ----------
-  const BUILTIN_ENGINE_LANGS = new Set(['c', 'cpp', 'python', 'java', 'csharp', 'go', 'rust', 'php', 'ruby', 'kotlin', 'bash', 'matlab', 'dart', 'perl']);
+  const BUILTIN_ENGINE_LANGS = new Set(['c', 'cpp', 'python', 'java', 'csharp', 'go', 'rust', 'php', 'ruby', 'kotlin', 'typescript', 'bash', 'matlab', 'dart', 'perl']);
 
   function buildRuntimes() {
     const list = (window.MC_LANG_ORDER || []).map((id) => {
       const m = (window.MC_LANGS && window.MC_LANGS[id]) || { name: id, badge: id.toUpperCase(), color: '#2b7de9', stripe: '#2b7de9', ext: '.' + id };
-      const fullNative = ['html', 'css', 'javascript', 'typescript', 'json', 'markdown'].includes(id) || (id === 'sql' && window.MasterCodingAndroid);
+      const fullNative = ['html', 'css', 'javascript', 'json', 'markdown'].includes(id) || (id === 'sql' && Boolean(window.MasterCodingAndroid));
       const isBuiltIn = BUILTIN_ENGINE_LANGS.has(id);
+      const statusMode = fullNative ? 'offline' : (isBuiltIn ? 'subset' : 'online');
+      const statusText = fullNative ? 'FULLY OFFLINE' : (isBuiltIn ? 'PARTIALLY OFFLINE' : 'NOT INSTALLED');
       return {
         id,
         name: m.name,
@@ -1425,8 +1549,9 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
         stripe: m.stripe,
         extensions: [m.ext],
         available: fullNative || isBuiltIn,
-        statusMode: fullNative ? 'offline' : 'subset',
-        version: fullNative ? (id === 'sql' ? 'Android SQLite' : 'Native Offline') : 'Offline Engine',
+        statusMode,
+        statusText,
+        version: fullNative ? (id === 'sql' ? 'Android SQLite' : 'Native Offline') : (isBuiltIn ? 'Subset Engine' : 'Not Installed'),
         builtin: fullNative,
       };
     });
@@ -1440,6 +1565,8 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
       lang === 'javascript' ? 'Android WebView V8 Engine (Real Native Offline)'
       : lang === 'typescript' ? 'Type-Strip Subset + WebView V8 (No Full tsc Type Checker)'
       : lang === 'sql' && window.MasterCodingAndroid ? 'Android Native SQLite3 (Real In-Memory Database)'
+      : lang === 'html' ? 'Built-in HTML Syntax Checker & WebView Preview (Offline)'
+      : lang === 'css' ? 'Built-in CSS Syntax Checker & WebView Preview (Offline)'
       : lang === 'json' ? 'JSON Native Validator (Real Offline)'
       : `Built-in ${lang.toUpperCase()} Subset Interpreter (NOT full native compiler — connect Termux/PC server.py for full toolchain)`;
 
@@ -1447,6 +1574,8 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
 
     let problems = [];
     if (lang === 'python') problems = checkPythonSyntax(code);
+    else if (lang === 'html') problems = checkHtmlSyntax(code);
+    else if (lang === 'css') problems = checkCssSyntax(code);
     else if (['c', 'cpp', 'java', 'csharp', 'go', 'rust', 'php', 'kotlin', 'dart'].includes(lang)) problems = checkBraceSyntax(code, lang);
     else if (['ruby', 'bash', 'matlab', 'perl'].includes(lang)) problems = checkSimpleQuotes(code);
     else if (lang === 'javascript') {
@@ -1496,7 +1625,7 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     const rt0 = performance.now();
     try {
       let outText = '';
-      if (lang === 'c' || lang === 'cpp') outText = runSimpleC(code, stdinText);
+      if (lang === 'c' || lang === 'cpp') outText = runSimpleC(code, stdinText, lang);
       else if (lang === 'python') outText = runSimplePython(code, stdinText);
       else if (['java', 'csharp', 'go', 'rust', 'php', 'kotlin', 'dart'].includes(lang)) outText = runBraceLang(lang, code);
       else if (lang === 'ruby') outText = runRubyOffline(code);

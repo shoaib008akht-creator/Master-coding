@@ -391,7 +391,8 @@
       if (!m) return;
       const rt = rtInfo(id);
       const statusMode = rt ? (rt.statusMode || (rt.available ? 'offline' : 'online')) : (['html', 'css', 'json', 'markdown'].includes(id) ? 'offline' : 'online');
-      const statusLabel = statusMode === 'subset' ? 'offline core' : statusMode;
+      const statusTitle = (rt && rt.statusText) || (statusMode === 'subset' ? 'PARTIALLY OFFLINE' : (statusMode === 'offline' ? 'FULLY OFFLINE' : 'NOT INSTALLED'));
+      const statusLabel = statusMode === 'subset' ? 'partial' : (statusMode === 'offline' ? 'offline' : 'missing');
       const isActive = id === state.activeLang;
       const count = state.sessions[id] ? state.sessions[id].files.length : 0;
 
@@ -402,7 +403,7 @@
       btn.innerHTML = `
         ${logoHtml(id, 26)}
         <span class="mc-lang-name">${esc(m.name)}${count ? ` <span style="opacity:0.65;font-size:11px;font-weight:400;">(${count})</span>` : ''}</span>
-        <span class="mc-status-badge ${statusMode}">${statusLabel}</span>
+        <span class="mc-status-badge ${statusMode}" title="${esc(statusTitle)}">${statusLabel}</span>
         ${isActive ? '<span class="mc-check">✓</span>' : ''}
       `;
       btn.onclick = () => switchLanguage(id);
@@ -1006,6 +1007,7 @@
     if (!tab || !p || !p.correct) return;
     if (p.correct.startsWith('#include')) {
       if (!tab.content.includes(p.correct)) {
+        pushHistory(tab, tab.content, el.codeInput.selectionStart, el.codeInput.selectionEnd);
         tab.content = p.correct + '\n' + tab.content;
         el.codeInput.value = tab.content;
         tab.dirty = true;
@@ -1023,15 +1025,18 @@
     const lines = tab.content.split('\n');
     if (p.line >= 1 && p.line <= lines.length) {
       const ln = lines[p.line - 1];
+      let nextLine = null;
       if (p.wrong && ln.includes(p.wrong)) {
         const idx = ln.lastIndexOf(p.wrong);
-        lines[p.line - 1] = ln.slice(0, idx) + p.correct + ln.slice(idx + p.wrong.length);
+        nextLine = ln.slice(0, idx) + p.correct + ln.slice(idx + p.wrong.length);
       } else if (p.correct.endsWith(';')) {
-        lines[p.line - 1] = ln.trimEnd() + ';';
+        nextLine = ln.trimEnd() + ';';
       } else {
         jumpTo(p.line, p.col || 1, p);
         return;
       }
+      pushHistory(tab, tab.content, el.codeInput.selectionStart, el.codeInput.selectionEnd);
+      lines[p.line - 1] = nextLine;
       tab.content = lines.join('\n');
       el.codeInput.value = tab.content;
       tab.dirty = tab.content !== tab.savedContent;
@@ -1112,6 +1117,39 @@
     const tab = activeTab();
     if (!tab) return toast('Open or create a file first.', 'err');
 
+    if (compileOnly && ['html', 'css'].includes(state.activeLang) && window.MCOffline) {
+      // Let offline checker validate HTML/CSS syntax when pressing F9 Compile
+      if (state.currentRunId) await stopRun();
+      tab.problems = [];
+      hideInlineError();
+      resetEditorSyncCache();
+      syncEditorState({ rehighlight: true, forceLines: true });
+      renderErrorsTable([]);
+      el.consoleOverlay.classList.add('hidden');
+      switchPanel('log');
+      const sHtml = sess();
+      window.MCOffline.runOffline(state.activeLang, tab.path, tab.content, '', true, (ev, d) => {
+        if (ev === 'problems') {
+          tab.problems = d.items || [];
+          renderErrorsTable(tab.problems);
+          resetEditorSyncCache();
+          syncEditorState({ rehighlight: true, forceLines: true });
+        } else if (ev === 'exit') {
+          const errs = d.errors || 0;
+          const warns = d.warnings || 0;
+          sHtml.compileLog = `Checker: Built-in ${state.activeLang.toUpperCase()} Syntax Checker (Offline)\nWorkspace: ${state.activeLang}/${tab.path}\nError Type: ${errs ? 'Compilation / Syntax Error' : 'None'}\n- Errors: ${errs}\n- Warnings: ${warns}`;
+          el.compileLogPre.textContent = sHtml.compileLog;
+          if (errs === 0) { switchPanel('log'); toast('Syntax clean — 0 errors!', 'ok'); }
+          else {
+            switchPanel('compiler');
+            const firstErr = (tab.problems || []).find((p) => p.severity === 'error');
+            if (firstErr) jumpTo(firstErr.line, firstErr.col || 1, firstErr);
+            toast(`Found ${errs} syntax error(s)`, 'err');
+          }
+        }
+      });
+      return;
+    }
     if (!compileOnly && ['html', 'css', 'markdown'].includes(state.activeLang)) {
       await saveActive(true);
       state.previewOpen = true;
@@ -1154,8 +1192,11 @@
       } else if (ev === 'stderr') {
         if (!compileOnly) appendConsole(d.data, 'mc-con-err');
       } else if (ev === 'exit') {
-        tab.savedContent = tab.content;
-        tab.dirty = false;
+        const isUnavailable = d.stage === 'setup' || d.errorType === 'unavailable';
+        if (!isUnavailable) {
+          tab.savedContent = tab.content;
+          tab.dirty = false;
+        }
         renderTabs();
         updateHeaderAndStatus();
         compileMs = d.compileMs || compileMs;
@@ -1163,31 +1204,42 @@
         const runSec = ((d.durationMs || 0) / 1000).toFixed(3);
         const errs = d.stage === 'compile' ? (d.errors ?? lastErrs) : (d.code === 0 ? 0 : lastErrs || 1);
         const warns = d.warnings ?? lastWarns;
+        const errTypeLabel =
+          d.errorType === 'unavailable' ? 'Toolchain Not Installed'
+          : d.errorType === 'timeout' ? 'Execution Timeout'
+          : d.errorType === 'compile_error' ? 'Compilation / Syntax Error'
+          : d.errorType === 'runtime_error' ? 'Runtime Error'
+          : (d.code === 0 ? 'None' : (d.stage === 'compile' ? 'Compilation / Syntax Error' : 'Runtime Error'));
 
-        s.compileLog = `Compiler: ${compilerText}\nWorkspace: ${state.activeLang}/${tab.path}\n\nCheck results...\n--------\n- Errors: ${errs}\n- Warnings: ${warns}\n- Check time: ${checkSec}s`;
-        s.debugLog = `Last Execution Summary\n----------------------\nLanguage: ${langMeta(state.activeLang).name}\nFile: ${state.activeLang}/${tab.path}\nCompiler: ${compilerText}\nStage: ${d.stage}\nExit Code: ${d.code}\nCompile Time: ${checkSec}s\nRun Time: ${runSec}s`;
+        s.compileLog = `Compiler: ${compilerText}\nWorkspace: ${state.activeLang}/${tab.path}\nError Type: ${errTypeLabel}\n\nCheck results...\n--------\n- Errors: ${errs}\n- Warnings: ${warns}\n- Check time: ${checkSec}s`;
+        s.debugLog = `Last Execution Summary\n----------------------\nLanguage: ${langMeta(state.activeLang).name}\nFile: ${state.activeLang}/${tab.path}\nCompiler: ${compilerText}\nStage: ${d.stage}\nError Type: ${errTypeLabel}\nExit Code: ${d.code}\nCompile Time: ${checkSec}s\nRun Time: ${runSec}s`;
         el.compileLogPre.textContent = s.compileLog;
         el.debugPre.textContent = s.debugLog;
 
-        if (d.stage === 'compile' && d.code !== 0) {
+        if (isUnavailable) {
+          switchPanel('log');
+          toast('Toolchain not installed locally — see Compiler Log', 'err');
+        } else if (d.stage === 'compile' && d.code !== 0) {
           if (!compileOnly) el.consoleOverlay.classList.add('hidden');
           switchPanel('compiler');
           // AUTOMATICALLY jump cursor to the FIRST error line & highlight it straight across in red!
           const firstErr = (tab.problems || []).find((p) => p.severity === 'error') || (tab.problems || [])[0];
           if (firstErr) jumpTo(firstErr.line, firstErr.col || 1, firstErr);
-          toast(`Found ${errs} error(s) — cursor moved to error line`, 'err');
+          toast(`Compilation Error: ${errs} error(s) — cursor moved to line`, 'err');
         } else if (compileOnly) {
           if (errs === 0) { switchPanel('log'); toast('Compiled cleanly — 0 errors!', 'ok'); }
           else {
             switchPanel('compiler');
             const firstErr = (tab.problems || []).find((p) => p.severity === 'error');
             if (firstErr) jumpTo(firstErr.line, firstErr.col || 1, firstErr);
-            toast(`Found ${errs} error(s)`, 'err');
+            toast(`${errTypeLabel}: ${errs} error(s)`, 'err');
           }
         } else {
           state.consoleFinished = true;
           el.consoleStdinBar.style.display = 'none';
-          appendConsole(`\n--------------------------------\nProcess exited after ${runSec} seconds with return value ${d.code}\nPress any key / tap Close to continue . . .`, 'mc-con-exit');
+          const exitNote = d.code === 0 ? '' : ` [${errTypeLabel}]`;
+          appendConsole(`\n--------------------------------\nProcess exited after ${runSec} seconds with return value ${d.code}${exitNote}\nPress any key / tap Close to continue . . .`, d.code === 0 ? 'mc-con-exit' : 'mc-con-err');
+          if (d.code !== 0) toast(`${errTypeLabel} (exit ${d.code})`, 'err');
           if (state.activeLang === 'php' && /<(html|body|div|h1|h2|p|table)\b/i.test(rawPhpOut)) {
             state.previewOpen = true;
             showHtmlPreview(rawPhpOut, `PHP Preview · ${tab.name}`);
@@ -1257,6 +1309,7 @@
         ? formatLocalBrace(tab.content, state.activeLang)
         : (await api('/api/format/code', { method: 'POST', body: JSON.stringify({ content: tab.content, language: state.activeLang }) })).formatted;
       const prev = tab.content;
+      pushHistory(tab, prev, el.codeInput.selectionStart, el.codeInput.selectionEnd);
       tab.content = formatted;
       el.codeInput.value = tab.content;
       tab.dirty = tab.content !== tab.savedContent;
