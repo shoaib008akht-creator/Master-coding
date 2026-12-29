@@ -1531,16 +1531,54 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     return problems;
   }
 
-  // ---------- Public API (called by app.js when standalone) ----------
-  const BUILTIN_ENGINE_LANGS = new Set(['c', 'cpp', 'python', 'java', 'csharp', 'go', 'rust', 'php', 'ruby', 'kotlin', 'typescript', 'bash', 'matlab', 'dart', 'perl']);
+  // ---------- Public API (v4.0 — Real On-Device Runtimes, Zero Fake Simulation) ----------
+  const UNAVAILABLE_NOTES = {
+    cpp: 'C++ (clang++ / libc++) requires a ~120 MB+ separate offline runtime package. Not bundled inside this APK.',
+    csharp: 'C# (.NET SDK) requires a ~180 MB+ separate offline runtime package. Not bundled inside this APK.',
+    go: 'Go toolchain requires a ~180 MB+ separate offline runtime package. Not bundled inside this APK.',
+    rust: 'Rust (rustc / cargo) requires a ~350 MB+ separate offline runtime package. Not bundled inside this APK.',
+    php: 'PHP CLI / WASM requires a ~25-90 MB separate offline runtime package. Not bundled inside this APK.',
+    kotlin: 'Kotlin compiler (kotlinc) requires a ~55 MB+ separate offline runtime package. Not bundled inside this APK.',
+    matlab: 'GNU Octave requires a ~250 MB+ separate offline runtime package. Not bundled inside this APK.',
+    dart: 'Dart SDK requires a ~200 MB+ separate offline runtime package. Not bundled inside this APK.',
+    perl: 'Perl 5 runtime requires a ~30 MB+ separate offline runtime package. Not bundled inside this APK.',
+    r: 'R / webR requires a ~47 MB+ separate offline runtime package. Not bundled inside this APK.',
+    swift: 'Swift SDK (~600 MB+) is technically unsupported inside a standalone Android APK.',
+  };
+
+  function getNativeCatalog() {
+    if (window.MasterCodingAndroid && typeof window.MasterCodingAndroid.getRuntimeCatalog === 'function') {
+      try { return JSON.parse(window.MasterCodingAndroid.getRuntimeCatalog()); } catch (_) {}
+    }
+    return null;
+  }
 
   function buildRuntimes() {
+    const nativeCat = getNativeCatalog();
     const list = (window.MC_LANG_ORDER || []).map((id) => {
       const m = (window.MC_LANGS && window.MC_LANGS[id]) || { name: id, badge: id.toUpperCase(), color: '#2b7de9', stripe: '#2b7de9', ext: '.' + id };
-      const fullNative = ['html', 'css', 'javascript', 'json', 'markdown'].includes(id) || (id === 'sql' && Boolean(window.MasterCodingAndroid));
-      const isBuiltIn = BUILTIN_ENGINE_LANGS.has(id);
-      const statusMode = fullNative ? 'offline' : (isBuiltIn ? 'subset' : 'online');
-      const statusText = fullNative ? 'FULLY OFFLINE' : (isBuiltIn ? 'PARTIALLY OFFLINE' : 'NOT INSTALLED');
+      if (nativeCat && nativeCat.languages && nativeCat.languages[id]) {
+        const nc = nativeCat.languages[id];
+        return {
+          id,
+          name: m.name,
+          badge: m.badge,
+          color: m.color,
+          stripe: m.stripe,
+          extensions: [m.ext],
+          available: Boolean(nc.available),
+          statusMode: nc.statusMode,
+          statusText: nc.statusText,
+          badgeColor: nc.badgeColor,
+          version: nc.version,
+          source: nc.source,
+          note: nc.note,
+          builtin: String(nc.source || '').startsWith('bundled'),
+        };
+      }
+      // Browser standalone fallback (no Android JNI bridge present)
+      const webNative = ['html', 'css', 'javascript', 'typescript', 'json', 'markdown'].includes(id);
+      const isSwift = id === 'swift';
       return {
         id,
         name: m.name,
@@ -1548,150 +1586,194 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
         color: m.color,
         stripe: m.stripe,
         extensions: [m.ext],
-        available: fullNative || isBuiltIn,
-        statusMode,
-        statusText,
-        version: fullNative ? (id === 'sql' ? 'Android SQLite' : 'Native Offline') : (isBuiltIn ? 'Subset Engine' : 'Not Installed'),
-        builtin: fullNative,
+        available: webNative,
+        statusMode: webNative ? 'offline' : (isSwift ? 'unsupported' : 'missing'),
+        statusText: webNative ? 'FULLY OFFLINE' : (isSwift ? 'NOT SUPPORTED' : 'NOT INSTALLED'),
+        badgeColor: webNative ? 'GREEN' : (isSwift ? 'GREY' : 'RED'),
+        version: webNative ? (id === 'typescript' ? 'TypeScript 5.8.3' : 'Native Offline') : (isSwift ? 'Not Supported' : 'Not Installed'),
+        source: webNative ? 'bundled-web' : 'offline-pack',
+        note: webNative ? 'Runs natively offline' : (UNAVAILABLE_NOTES[id] || 'Runtime not installed on device'),
+        builtin: webNative,
       };
     });
-    return { platform: window.MasterCodingAndroid ? 'Android APK (Offline)' : 'Browser Standalone', hasPty: false, workspace: 'local-device', languages: list };
+    return {
+      platform: nativeCat ? nativeCat.platform : (window.MasterCodingAndroid ? 'Android APK (Offline)' : 'Browser Standalone'),
+      abi: nativeCat ? nativeCat.abi : 'web',
+      hasPty: false,
+      workspace: 'local-device',
+      zeroTermux: true,
+      zeroServer: true,
+      languages: list,
+    };
   }
 
-  function runOffline(lang, path, code, stdinText, compileOnly, emit) {
+  async function runOffline(lang, path, code, stdinText, compileOnly, emit) {
     const t0 = performance.now();
     const label = `device/${lang}/${path}`;
-    const compilerName =
-      lang === 'javascript' ? 'Android WebView V8 Engine (Real Native Offline)'
-      : lang === 'typescript' ? 'Type-Strip Subset + WebView V8 (No Full tsc Type Checker)'
-      : lang === 'sql' && window.MasterCodingAndroid ? 'Android Native SQLite3 (Real In-Memory Database)'
-      : lang === 'html' ? 'Built-in HTML Syntax Checker & WebView Preview (Offline)'
-      : lang === 'css' ? 'Built-in CSS Syntax Checker & WebView Preview (Offline)'
-      : lang === 'json' ? 'JSON Native Validator (Real Offline)'
-      : `Built-in ${lang.toUpperCase()} Subset Interpreter (NOT full native compiler — connect Termux/PC server.py for full toolchain)`;
+    const v4 = window.MCRuntimesV4;
+    const bridge = window.MasterCodingAndroid;
 
-    emit('status', { stage: 'compiling', runId: 'offline-' + Date.now(), compiler: compilerName, execLabel: label });
-
-    let problems = [];
-    if (lang === 'python') problems = checkPythonSyntax(code);
-    else if (lang === 'html') problems = checkHtmlSyntax(code);
-    else if (lang === 'css') problems = checkCssSyntax(code);
-    else if (['c', 'cpp', 'java', 'csharp', 'go', 'rust', 'php', 'kotlin', 'dart'].includes(lang)) problems = checkBraceSyntax(code, lang);
-    else if (['ruby', 'bash', 'matlab', 'perl'].includes(lang)) problems = checkSimpleQuotes(code);
-    else if (lang === 'javascript' || lang === 'typescript') {
-      const checkSrc = lang === 'typescript'
-        ? code
-            .replace(/^\s*interface\s+\w+\s*\{[\s\S]*?\}\s*$/gm, (m) => m.replace(/[^\n]/g, ' '))
-            .replace(/:\s*(?:string|number|boolean|any|void|unknown|[A-Z]\w*(?:\[\])?)/g, '')
-        : code;
-      const lineCount = Math.max(1, checkSrc.split('\n').length);
-      try { new Function(checkSrc); } catch (e) {
-        let ln = 1, cl = 1;
-        // Prefer error.lineNumber or non-caller <anonymous> frame within valid source line bounds
-        const stackStr = String(e.stack || '');
-        const frames = [...stackStr.matchAll(/<anonymous>:(\d+):(\d+)/g)];
-        for (const m of frames) {
-          const cand = Math.max(1, parseInt(m[1], 10) - 2);
-          if (cand <= lineCount) { ln = cand; cl = Math.max(1, parseInt(m[2], 10)); break; }
-        }
-        // Fallback: if V8 syntax error omitted body frame, scan lines to locate first failing line
-        if (ln === 1 && lineCount > 1) {
-          const srcLines = checkSrc.split('\n');
-          for (let k = 1; k <= srcLines.length; k++) {
-            try { new Function(srcLines.slice(0, k).join('\n')); }
-            catch (e2) {
-              if (e2.message === e.message) { ln = k; break; }
-            }
-          }
-        }
-        problems = [{ line: Math.min(ln, lineCount), col: cl, severity: 'error', wrong: 'syntax', correct: 'Check line', message: e.message }];
-      }
-    } else if (lang === 'json') {
-      try { JSON.parse(code); } catch (e) {
-        const msg = String(e.message || e);
-        let ln = 1, cl = 1;
-        const mPos = msg.match(/position\s+(\d+)/i);
-        if (mPos) {
-          const p = Math.min(code.length, parseInt(mPos[1], 10));
-          const before = code.slice(0, p).split('\n');
-          ln = before.length;
-          cl = before[before.length - 1].length + 1;
-        } else {
-          const mSnip = msg.match(/,\s*(?:\.\.\.)?"([\s\S]+?)"\s+is not valid JSON/i);
-          if (mSnip) {
-            const unesc = mSnip[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-            const idx = code.indexOf(unesc.trim());
-            if (idx !== -1) {
-              const before = code.slice(0, idx + unesc.trim().length).split('\n');
-              ln = before.length;
-              cl = Math.max(1, before[before.length - 1].length);
-            }
-          }
-        }
-        problems = [{ line: ln, col: cl, severity: 'error', wrong: 'json', correct: 'Check syntax', message: msg }];
-      }
-    }
-
-    const compileMs = Math.max(1, Math.round(performance.now() - t0));
-    const errs = problems.filter((p) => p.severity === 'error').length;
-    const warns = problems.filter((p) => p.severity === 'warning').length;
-    emit('problems', { items: problems, errors: errs, warnings: warns, compileMs, compiler: compilerName });
-
-    if (errs > 0 || compileOnly) {
-      emit('exit', { code: errs > 0 ? 1 : 0, durationMs: 0, compileMs, stage: 'compile', errorType: errs > 0 ? 'compile_error' : 'none', errors: errs, warnings: warns });
+    // 1. Official Microsoft TypeScript 5.8.3 (Real tsc diagnostics + V8)
+    if (lang === 'typescript' && v4 && v4.runTypeScriptReal) {
+      await v4.runTypeScriptReal(code, path, compileOnly, emit);
       return;
     }
 
-    emit('status', { stage: 'running', runId: 'offline-' + Date.now(), compiler: compilerName, execLabel: label });
-    const rt0 = performance.now();
-    try {
-      let outText = '';
-      if (lang === 'c' || lang === 'cpp') outText = runSimpleC(code, stdinText, lang);
-      else if (lang === 'python') outText = runSimplePython(code, stdinText);
-      else if (['java', 'csharp', 'go', 'rust', 'php', 'kotlin', 'dart'].includes(lang)) outText = runBraceLang(lang, code);
-      else if (lang === 'ruby') outText = runRubyOffline(code);
-      else if (lang === 'bash') outText = runBashOffline(code);
-      else if (lang === 'matlab') outText = runMatlabOffline(code);
-      else if (lang === 'perl') outText = runPerlOffline(code);
-      else if (lang === 'javascript') outText = runJs(code, false);
-      else if (lang === 'typescript') outText = runJs(code, true);
-      else if (lang === 'json') outText = JSON.stringify(JSON.parse(code), null, 2) + '\n';
-      else if (lang === 'sql' && window.MasterCodingAndroid) {
-        const sqlOut = String(window.MasterCodingAndroid.runSql(code) || '');
-        const mLineErr = sqlOut.match(/^SQL_ERROR_LINE:(\d+):\s*([\s\S]*)$/);
-        if (mLineErr || sqlOut.startsWith('SQL_ERROR:')) {
-          const errLn = mLineErr ? Math.max(1, parseInt(mLineErr[1], 10)) : 1;
-          const errMsg = mLineErr ? mLineErr[2].trim() : sqlOut.slice('SQL_ERROR:'.length).trim();
-          emit('stderr', { data: `SQL Error (line ${errLn}): ${errMsg}\n` });
-          emit('problems', { items: [{ line: errLn, col: 1, severity: 'error', wrong: 'SQL', correct: 'Check query', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
-          emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
-          return;
-        }
-        outText = sqlOut;
-      }
-      else if (lang === 'sql') outText = '[Tip] Native SQLite3 runs inside the Android APK or via PC/Termux server.py.\n';
-      if (outText) emit('stdout', { data: outText });
-      emit('exit', { code: 0, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'none', errors: 0, warnings: warns });
-    } catch (err) {
-      const mLn = String(err.stack || '').match(/<anonymous>:(\d+):(\d+)/);
-      const ln = mLn ? Math.max(1, parseInt(mLn[1], 10) - 2) : 1;
-      const cl = mLn ? Math.max(1, parseInt(mLn[2], 10)) : 1;
-      emit('stderr', { data: String(err.message || err) + '\n' });
-      emit('problems', { items: [{ line: ln, col: cl, severity: 'error', wrong: 'runtime', correct: 'Check line', message: String(err.message || err) }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
-      emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
+    // 2. Real Official Pyodide CPython 3.14 WASM (Android in-memory asset loader — ZERO server/internet)
+    if (lang === 'python' && v4 && v4.runPythonPyodide && bridge) {
+      const fs = loadLangFS('python');
+      await v4.runPythonPyodide(code, path, fs, stdinText, compileOnly, emit);
+      return;
     }
+
+    // 3. Real Native Android / ART / JNI / OS Runtimes (ZERO Termux, ZERO PC, ZERO server)
+    if (lang === 'lua' && bridge && typeof bridge.runLua === 'function' && v4) {
+      const resJson = bridge.runLua(code, stdinText || '', path, Boolean(compileOnly), 15000);
+      v4.emitNativeJsonResult('lua', path, resJson, compileOnly, t0, emit);
+      return;
+    }
+    if (lang === 'ruby' && bridge && typeof bridge.runRuby === 'function' && v4) {
+      const resJson = bridge.runRuby(code, stdinText || '', path, Boolean(compileOnly), 15000);
+      v4.emitNativeJsonResult('ruby', path, resJson, compileOnly, t0, emit);
+      return;
+    }
+    if (lang === 'c' && bridge && typeof bridge.runC === 'function' && v4) {
+      const fs = loadLangFS('c');
+      const resJson = bridge.runC(path, code, JSON.stringify(fs), stdinText || '', Boolean(compileOnly), 20000);
+      v4.emitNativeJsonResult('c', path, resJson, compileOnly, t0, emit);
+      return;
+    }
+    if (lang === 'java' && bridge && typeof bridge.runJava === 'function' && v4) {
+      const fs = loadLangFS('java');
+      const resJson = bridge.runJava(path, code, JSON.stringify(fs), stdinText || '', Boolean(compileOnly), 25000);
+      v4.emitNativeJsonResult('java', path, resJson, compileOnly, t0, emit);
+      return;
+    }
+    if (lang === 'bash' && bridge && typeof bridge.runShell === 'function' && v4) {
+      const resJson = bridge.runShell(code, stdinText || '', Boolean(compileOnly), 15000);
+      v4.emitNativeJsonResult('bash', path, resJson, compileOnly, t0, emit);
+      return;
+    }
+
+    // 4. Built-in Real Native WebView / JSON / Android SQLite Runtimes
+    if (lang === 'javascript' || lang === 'json' || lang === 'html' || lang === 'css' || (lang === 'sql' && bridge)) {
+      const compilerName =
+        lang === 'javascript' ? 'Android WebView V8 Engine (Real Native Offline)'
+        : lang === 'sql' ? 'Android Native SQLite3 (Real In-Memory Database)'
+        : lang === 'html' ? 'Built-in HTML Syntax Checker & WebView Preview (Offline)'
+        : lang === 'css' ? 'Built-in CSS Syntax Checker & WebView Preview (Offline)'
+        : 'JSON Native Validator (Real Offline)';
+
+      emit('status', { stage: 'compiling', runId: 'offline-' + Date.now(), compiler: compilerName, execLabel: label });
+
+      let problems = [];
+      if (lang === 'html') problems = checkHtmlSyntax(code);
+      else if (lang === 'css') problems = checkCssSyntax(code);
+      else if (lang === 'javascript') {
+        const lineCount = Math.max(1, code.split('\n').length);
+        try { new Function(code); } catch (e) {
+          let ln = 1, cl = 1;
+          const frames = [...String(e.stack || '').matchAll(/<anonymous>:(\d+):(\d+)/g)];
+          for (const m of frames) {
+            const cand = Math.max(1, parseInt(m[1], 10) - 2);
+            if (cand <= lineCount) { ln = cand; cl = Math.max(1, parseInt(m[2], 10)); break; }
+          }
+          if (ln === 1 && lineCount > 1) {
+            const srcLines = code.split('\n');
+            for (let k = 1; k <= srcLines.length; k++) {
+              try { new Function(srcLines.slice(0, k).join('\n')); }
+              catch (e2) { if (e2.message === e.message) { ln = k; break; } }
+            }
+          }
+          problems = [{ line: Math.min(ln, lineCount), col: cl, severity: 'error', wrong: 'syntax', correct: 'Check line', message: e.message }];
+        }
+      } else if (lang === 'json') {
+        try { JSON.parse(code); } catch (e) {
+          const msg = String(e.message || e);
+          let ln = 1, cl = 1;
+          const mPos = msg.match(/position\s+(\d+)/i);
+          if (mPos) {
+            const p = Math.min(code.length, parseInt(mPos[1], 10));
+            const before = code.slice(0, p).split('\n');
+            ln = before.length;
+            cl = before[before.length - 1].length + 1;
+          } else {
+            const mSnip = msg.match(/,\s*(?:\.\.\.)?"([\s\S]+?)"\s+is not valid JSON/i);
+            if (mSnip) {
+              const unesc = mSnip[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+              const idx = code.indexOf(unesc.trim());
+              if (idx !== -1) {
+                const before = code.slice(0, idx + unesc.trim().length).split('\n');
+                ln = before.length;
+                cl = Math.max(1, before[before.length - 1].length);
+              }
+            }
+          }
+          problems = [{ line: ln, col: cl, severity: 'error', wrong: 'json', correct: 'Check syntax', message: msg }];
+        }
+      }
+
+      const compileMs = Math.max(1, Math.round(performance.now() - t0));
+      const errs = problems.filter((p) => p.severity === 'error').length;
+      const warns = problems.filter((p) => p.severity === 'warning').length;
+      emit('problems', { items: problems, errors: errs, warnings: warns, compileMs, compiler: compilerName });
+
+      if (errs > 0 || compileOnly) {
+        emit('exit', { code: errs > 0 ? 1 : 0, durationMs: 0, compileMs, stage: 'compile', errorType: errs > 0 ? 'compile_error' : 'none', errors: errs, warnings: warns });
+        return;
+      }
+
+      emit('status', { stage: 'running', runId: 'offline-' + Date.now(), compiler: compilerName, execLabel: label });
+      const rt0 = performance.now();
+      try {
+        let outText = '';
+        if (lang === 'javascript') outText = runJs(code, false);
+        else if (lang === 'json') outText = JSON.stringify(JSON.parse(code), null, 2) + '\n';
+        else if (lang === 'sql') {
+          const sqlOut = String(bridge.runSql(code) || '');
+          const mLineErr = sqlOut.match(/^SQL_ERROR_LINE:(\d+):\s*([\s\S]*)$/);
+          if (mLineErr || sqlOut.startsWith('SQL_ERROR:')) {
+            const errLn = mLineErr ? Math.max(1, parseInt(mLineErr[1], 10)) : 1;
+            const errMsg = mLineErr ? mLineErr[2].trim() : sqlOut.slice('SQL_ERROR:'.length).trim();
+            emit('stderr', { data: `SQL Error (line ${errLn}): ${errMsg}\n` });
+            emit('problems', { items: [{ line: errLn, col: 1, severity: 'error', wrong: 'SQL', correct: 'Check query', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
+            emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
+            return;
+          }
+          outText = sqlOut;
+        }
+        if (outText) emit('stdout', { data: outText });
+        emit('exit', { code: 0, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'none', errors: 0, warnings: warns });
+      } catch (err) {
+        const lineCount = Math.max(1, code.split('\n').length);
+        let ln = 1, cl = 1;
+        for (const m of [...String(err.stack || '').matchAll(/<anonymous>:(\d+):(\d+)/g)]) {
+          const cand = Math.max(1, parseInt(m[1], 10) - 2);
+          if (cand <= lineCount) { ln = cand; cl = Math.max(1, parseInt(m[2], 10)); break; }
+        }
+        emit('stderr', { data: String(err.message || err) + '\n' });
+        emit('problems', { items: [{ line: ln, col: cl, severity: 'error', wrong: 'runtime', correct: 'Check line', message: String(err.message || err) }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
+        emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
+      }
+      return;
+    }
+
+    // 5. Honest Reporting for Uninstalled / Unsupported Languages (NO fake JS simulation!)
+    const reason = UNAVAILABLE_NOTES[lang] || `No genuine offline runtime for '${lang}' is installed on this device.`;
+    const labelMsg = lang === 'swift' ? 'NOT SUPPORTED' : 'NOT INSTALLED';
+    emit('status', { stage: 'error', runId: 'unavail-' + Date.now(), compiler: `${lang.toUpperCase()} (${labelMsg})`, execLabel: label });
+    emit('stderr', { data: `[${labelMsg}] ${reason}\n` });
+    emit('exit', { code: 1, durationMs: 0, compileMs: 0, stage: 'setup', errorType: 'unavailable', errors: 1, warnings: 0 });
   }
 
   function getRuntimeSummary() {
-    let deviceInfo = null;
-    if (window.MasterCodingAndroid && typeof window.MasterCodingAndroid.getRuntimeInfo === 'function') {
-      try { deviceInfo = JSON.parse(window.MasterCodingAndroid.getRuntimeInfo()); } catch (_) {}
-    }
+    const cat = getNativeCatalog();
     return {
       isAndroid: Boolean(window.MasterCodingAndroid),
-      device: deviceInfo,
-      bundledNative: ['javascript', 'html', 'css', 'json', 'markdown'].concat(window.MasterCodingAndroid ? ['sql'] : []),
-      requiresLocalToolchainForNative: ['c', 'cpp', 'python', 'java', 'typescript', 'csharp', 'go', 'rust', 'php', 'ruby', 'kotlin', 'bash', 'matlab', 'dart', 'perl', 'lua', 'swift', 'r'],
+      device: cat,
+      bundledNative: ['javascript', 'typescript', 'html', 'css', 'json', 'markdown', 'sql', 'c', 'python', 'java', 'bash', 'ruby', 'lua'],
+      offlinePackRequired: ['cpp', 'csharp', 'go', 'rust', 'php', 'kotlin', 'matlab', 'dart', 'perl', 'r'],
+      unsupported: ['swift'],
     };
   }
 

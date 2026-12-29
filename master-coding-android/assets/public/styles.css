@@ -258,8 +258,10 @@ button, input, select, textarea {
   text-transform: lowercase;
 }
 .mc-status-badge.offline { background: #1e8f48; color: #ffffff; }
-.mc-status-badge.subset { background: #8f5c00; color: #fde68a; }
-.mc-status-badge.online { background: #4b5563; color: #d1d5db; }
+.mc-status-badge.subset { background: #b45309; color: #fff7ed; }
+.mc-status-badge.missing { background: #b91c1c; color: #fee2e2; }
+.mc-status-badge.unsupported { background: #4b5563; color: #d1d5db; }
+.mc-status-badge.online { background: #b91c1c; color: #fee2e2; }
 .mc-check { font-size: 14px; font-weight: 800; color: #fff; margin-left: 2px; }
 
 /* 2. White Rounded Menu Bar (2 rows of 5 on compact, single clean row on wide) */

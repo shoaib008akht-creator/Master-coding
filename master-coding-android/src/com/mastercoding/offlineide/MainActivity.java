@@ -7,6 +7,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.graphics.Insets;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -16,13 +17,31 @@ import android.view.WindowInsetsController;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.window.OnBackInvokedDispatcher;
 
+import com.mastercoding.offlineide.nativebridges.CBridge;
+import com.mastercoding.offlineide.nativebridges.JavaBridge;
+import com.mastercoding.offlineide.nativebridges.LuaBridge;
+import com.mastercoding.offlineide.nativebridges.RubyBridge;
+import com.mastercoding.offlineide.nativebridges.ShellBridge;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Map;
+
 public class MainActivity extends Activity {
+    private static final String VIRTUAL_RUNTIME_HOST = "mc-runtime.internal";
     private WebView webView;
     private FrameLayout rootLayout;
 
@@ -30,6 +49,11 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Clean leftover temp build folders from any prior crash
+        cleanCacheSubdir("mc_c");
+        cleanCacheSubdir("mc_java");
+        cleanCacheSubdir("mc_sh");
 
         Window window = getWindow();
         if (Build.VERSION.SDK_INT >= 30) {
@@ -49,16 +73,40 @@ public class MainActivity extends Activity {
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
         s.setSaveFormData(false);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
         s.setSupportZoom(false);
         s.setTextZoom(100);
         s.setMinimumFontSize(1);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setCacheMode(WebSettings.LOAD_NO_CACHE);
 
         webView.setWebChromeClient(new WebChromeClient());
-        webView.setWebViewClient(new WebViewClient());
+        // Serve bundled WASM/Pyodide assets purely in-memory from APK assets (NO network, NO localhost server!)
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request != null ? request.getUrl() : null;
+                if (uri != null && VIRTUAL_RUNTIME_HOST.equals(uri.getHost())) {
+                    String path = uri.getPath() != null ? uri.getPath().replaceAll("^/+", "") : "";
+                    if (path.contains("..")) return empty404();
+                    String assetPath = "public/runtimes/" + path;
+                    try {
+                        InputStream is = getAssets().open(assetPath);
+                        String mime = guessMime(path);
+                        Map<String, String> headers = new HashMap<>();
+                        headers.put("Access-Control-Allow-Origin", "*");
+                        headers.put("Access-Control-Allow-Methods", "GET, OPTIONS");
+                        headers.put("Access-Control-Allow-Headers", "*");
+                        headers.put("Cache-Control", "max-age=31536000, immutable");
+                        return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers, is);
+                    } catch (Exception e) {
+                        return empty404();
+                    }
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+        });
         webView.addJavascriptInterface(new AndroidBridge(), "MasterCodingAndroid");
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -92,7 +140,6 @@ public class MainActivity extends Activity {
         setContentView(rootLayout);
         rootLayout.requestApplyInsets();
 
-        // Keep white/light icons on the dark navy status bar
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController ctrl = window.getInsetsController();
             if (ctrl != null) {
@@ -116,6 +163,36 @@ public class MainActivity extends Activity {
         }
 
         webView.loadUrl("file:///android_asset/public/index.html");
+    }
+
+    private void cleanCacheSubdir(String name) {
+        try {
+            File d = new File(getCacheDir(), name);
+            deleteRec(d);
+        } catch (Exception ignored) {}
+    }
+
+    private void deleteRec(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) { for (File k : kids) deleteRec(k); }
+        f.delete();
+    }
+
+    private static String guessMime(String path) {
+        String low = path.toLowerCase(java.util.Locale.ROOT);
+        if (low.endsWith(".wasm")) return "application/wasm";
+        if (low.endsWith(".mjs") || low.endsWith(".js")) return "application/javascript";
+        if (low.endsWith(".json")) return "application/json";
+        if (low.endsWith(".zip")) return "application/zip";
+        if (low.endsWith(".txt") || low.endsWith(".ts")) return "text/plain";
+        return "application/octet-stream";
+    }
+
+    private static WebResourceResponse empty404() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", headers, new ByteArrayInputStream(new byte[0]));
     }
 
     private void handleBackAction() {
@@ -144,10 +221,61 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private static Map<String, String> parseExtraFiles(String json) {
+        Map<String, String> map = new HashMap<>();
+        if (json == null || json.isEmpty()) return map;
+        try {
+            JSONObject obj = new JSONObject(json);
+            Iterator<String> it = obj.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                map.put(k, obj.optString(k, ""));
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
     public class AndroidBridge {
         @JavascriptInterface
         public boolean isAndroid() {
             return true;
+        }
+
+        @JavascriptInterface
+        public String getRuntimeCatalog() {
+            return RuntimeManager.buildRuntimeCatalogJson(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public String getRuntimeInfo() {
+            String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "unknown";
+            return "{\"abi\":\"" + abi + "\",\"sdk\":" + Build.VERSION.SDK_INT
+                + ",\"bundled\":[\"javascript\",\"typescript\",\"html\",\"css\",\"json\",\"markdown\",\"sql\",\"c\",\"python\",\"java\",\"bash\",\"ruby\",\"lua\"]}";
+        }
+
+        @JavascriptInterface
+        public String runLua(String code, String stdinText, String fileName, boolean compileOnly, int timeoutMs) {
+            return LuaBridge.execute(code, stdinText, fileName, compileOnly, timeoutMs);
+        }
+
+        @JavascriptInterface
+        public String runRuby(String code, String stdinText, String fileName, boolean compileOnly, int timeoutMs) {
+            return RubyBridge.execute(code, stdinText, fileName, compileOnly, timeoutMs);
+        }
+
+        @JavascriptInterface
+        public String runC(String fileName, String code, String extraFilesJson, String stdinText, boolean compileOnly, int timeoutMs) {
+            return CBridge.execute(MainActivity.this, fileName, code, parseExtraFiles(extraFilesJson), stdinText, compileOnly, timeoutMs);
+        }
+
+        @JavascriptInterface
+        public String runJava(String fileName, String code, String extraFilesJson, String stdinText, boolean compileOnly, int timeoutMs) {
+            return JavaBridge.execute(MainActivity.this, fileName, code, parseExtraFiles(extraFilesJson), stdinText, compileOnly, timeoutMs);
+        }
+
+        @JavascriptInterface
+        public String runShell(String script, String stdinText, boolean compileOnly, int timeoutMs) {
+            return ShellBridge.execute(MainActivity.this, script, stdinText, compileOnly, timeoutMs);
         }
 
         @JavascriptInterface
@@ -201,13 +329,6 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {}
             return "";
-        }
-
-        @JavascriptInterface
-        public String getRuntimeInfo() {
-            String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "unknown";
-            return "{\"abi\":\"" + abi + "\",\"sdk\":" + Build.VERSION.SDK_INT
-                + ",\"bundled\":[\"javascript\",\"html\",\"css\",\"json\",\"markdown\",\"sql\"]}";
         }
 
         private String stripSqlStringsAndComments(String s) {

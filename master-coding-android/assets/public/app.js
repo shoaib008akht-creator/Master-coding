@@ -1250,7 +1250,7 @@
 
     if (useOffline()) {
       window.MCOffline.writeFile(state.activeLang, tab.path, tab.content);
-      window.MCOffline.runOffline(state.activeLang, tab.path, tab.content, el.stdinBox.value || '', compileOnly, onEvent);
+      await window.MCOffline.runOffline(state.activeLang, tab.path, tab.content, el.stdinBox.value || '', compileOnly, onEvent);
       state.currentRunId = null;
       loadFiles(state.activeLang);
       return;
