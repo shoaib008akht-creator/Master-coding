@@ -29,6 +29,41 @@
     });
   }
 
+  // ----- Unified Token & Category Extractor (NEVER sets wrong='c'/'python'/'java'!) -----
+  function extractOffendingToken(code, lineNum, colNum, message) {
+    const msg = String(message || '');
+    const mNear = msg.match(/(?:near|got|unexpected token|cannot find name|undeclared|unknown type name|no such column:|no such table:)\s*['"`]?([A-Za-z_.$][\w.$]*|[^\s'"`]{1,24})['"`]?/i);
+    if (mNear && mNear[1]) {
+      const tok = mNear[1].replace(/[.,:;]+$/, '');
+      if (tok && tok.length <= 32) return tok;
+    }
+    const mQuote = msg.match(/['"`]([^'"`]{1,32})['"`]/);
+    if (mQuote && mQuote[1] && !/^(string|number|boolean|object|undefined|null)$/i.test(mQuote[1])) {
+      return mQuote[1];
+    }
+    if (code && lineNum >= 1) {
+      const lines = String(code).split('\n');
+      const ln = lines[lineNum - 1] || '';
+      if (ln.trim()) {
+        const idx = Math.max(0, Math.min(ln.length - 1, (colNum || 1) - 1));
+        const mTok = ln.slice(idx).trim().match(/^[A-Za-z_$][A-Za-z0-9_$]*|^\S+/);
+        if (mTok) return mTok[0].slice(0, 32);
+      }
+    }
+    return '—';
+  }
+
+  function inferDiagCategory(lang, message, severity) {
+    if (severity === 'warning') return 'Warning';
+    const low = String(message || '').toLowerCase();
+    if (low.includes('include file') || low.includes('macro')) return 'Preprocessor';
+    if (low.includes('undefined symbol') || low.includes('undefined reference') || low.includes('library')) return 'Linker';
+    if (lang === 'typescript' && /\bts\d{4}\b/.test(low)) return 'Type/Semantic';
+    if (low.includes('typeerror') || low.includes('not assignable') || low.includes('incompatible') || low.includes('undeclared')) return 'Type/Semantic';
+    if (low.includes('syntax') || low.includes('expected') || low.includes('unexpected')) return 'Syntax';
+    return 'Runtime';
+  }
+
   // ----- Official Microsoft TypeScript 5.8.3 Compiler (100% Offline, Pure In-Memory) -----
   async function ensureTypeScript() {
     if (!window.ts) await loadScriptOnce('./runtimes/ts/typescript.js');
@@ -89,12 +124,16 @@
       }
       const msg = ts.flattenDiagnosticMessageText(d.messageText, '\n');
       const sev = d.category === ts.DiagnosticCategory.Warning ? 'warning' : 'error';
+      const wrong = extractOffendingToken(code, line, col, msg) !== '—'
+        ? extractOffendingToken(code, line, col, msg)
+        : `TS${d.code}`;
       problems.push({
         file: mainName,
         line,
         col,
         severity: sev,
-        wrong: `TS${d.code}`,
+        category: inferDiagCategory('typescript', `TS${d.code}: ${msg}`, sev),
+        wrong,
         correct: 'Check type',
         message: `TS${d.code}: ${msg}`,
       });
@@ -135,7 +174,7 @@
     } catch (e) {
       const msg = String(e.message || e);
       emit('stderr', { data: msg + '\n' });
-      emit('problems', { items: [{ line: 1, col: 1, severity: 'error', wrong: 'TS', correct: 'Check line', message: msg }], errors: 1, warnings: 0, compileMs: Math.round(performance.now() - t0), compiler: compilerName });
+      emit('problems', { items: [{ file: fileName, line: 1, col: 1, severity: 'error', category: 'Runtime', wrong: extractOffendingToken(code, 1, 1, msg), correct: 'Check line', message: msg }], errors: 1, warnings: 0, compileMs: Math.round(performance.now() - t0), compiler: compilerName });
       emit('exit', { code: 1, durationMs: 0, compileMs: Math.round(performance.now() - t0), stage: 'run', errorType: 'runtime_error', errors: 1, warnings: 0 });
     }
   }
@@ -195,6 +234,7 @@ except Exception:
 _mc_ok = True
 _mc_err_type = 'none'
 _mc_line = 0
+_mc_col = 1
 _mc_ver = sys.version.split()[0]
 
 try:
@@ -206,6 +246,7 @@ except SyntaxError as _se:
     _mc_ok = False
     _mc_err_type = 'compile_error'
     _mc_line = _se.lineno or 1
+    _mc_col = _se.offset or 1
     traceback.print_exception(type(_se), _se, _se.__traceback__, file=_mc_err)
 except SystemExit as _sx:
     _code_val = _sx.code if isinstance(_sx.code, int) else (0 if _sx.code is None else 1)
@@ -229,6 +270,7 @@ json.dumps({
     'exitCode': 0 if _mc_ok else 1,
     'errorType': _mc_err_type,
     'line': _mc_line or (0 if _mc_ok else 1),
+    'col': _mc_col,
     'stdout': _mc_out.getvalue(),
     'stderr': _mc_err.getvalue(),
     'version': f'CPython {_mc_ver} (Pyodide WASM)'
@@ -236,14 +278,16 @@ json.dumps({
 `);
       const res = JSON.parse(rawJson);
       const ms = Math.max(1, Math.round(performance.now() - t0));
+      const errMsg = (res.stderr.trim().split('\n').pop() || 'Python Error').slice(0, 240);
       const probs = res.ok ? [] : [{
         file: fileName,
         line: res.line || 1,
-        col: 1,
+        col: res.col || 1,
         severity: 'error',
-        wrong: 'python',
+        category: res.errorType === 'compile_error' ? 'Syntax' : 'Runtime',
+        wrong: extractOffendingToken(code, res.line || 1, res.col || 1, errMsg),
         correct: 'Check line',
-        message: (res.stderr.trim().split('\n').pop() || 'Python Error').slice(0, 240),
+        message: errMsg,
       }];
       emit('problems', { items: probs, errors: probs.length, warnings: 0, compileMs: ms, compiler: res.version || compilerName });
       if (res.stdout) emit('stdout', { data: res.stdout });
@@ -252,42 +296,49 @@ json.dumps({
     } catch (e) {
       const msg = String(e.message || e);
       emit('stderr', { data: msg + '\n' });
-      emit('problems', { items: [{ line: 1, col: 1, severity: 'error', wrong: 'python', correct: 'Check line', message: msg }], errors: 1, warnings: 0, compileMs: Math.round(performance.now() - t0), compiler: compilerName });
+      emit('problems', { items: [{ file: fileName, line: 1, col: 1, severity: 'error', category: 'Toolchain', wrong: '—', correct: 'Check runtime', message: msg }], errors: 1, warnings: 0, compileMs: Math.round(performance.now() - t0), compiler: compilerName });
       emit('exit', { code: 1, durationMs: 0, compileMs: Math.round(performance.now() - t0), stage: 'setup', errorType: 'unavailable', errors: 1, warnings: 0 });
     }
   }
 
-  // ----- Unified Native Android Bridge Result Emitter -----
-  function emitNativeJsonResult(lang, fileName, resJson, compileOnly, startMs, emit) {
+  // ----- Unified Native Android Bridge Result Emitter (NO wrong: lang bug!) -----
+  function emitNativeJsonResult(lang, fileName, resJson, compileOnly, startMs, emit, sourceCode = '') {
     let res;
     try { res = JSON.parse(resJson); } catch (_) {
-      res = { ok: false, exitCode: 1, errorType: 'runtime_error', line: 1, stdout: '', stderr: String(resJson || 'Unknown native error'), version: lang };
+      res = { ok: false, exitCode: 1, errorType: 'runtime_error', line: 0, stdout: '', stderr: String(resJson || 'Unknown native error'), version: lang };
     }
     const ms = Math.max(1, Math.round(performance.now() - startMs));
     const compilerLabel = res.version || lang;
     let probs = Array.isArray(res.problems) ? res.problems : [];
     if (!res.ok && probs.length === 0) {
+      const firstMeaningful = ((res.stderr || '').split('\n')
+        .map((s) => s.trim())
+        .find((s) => s && !s.startsWith('In file included from') && !s.startsWith('from ') && !s.startsWith('^')) || `${lang} error`).slice(0, 260);
+      const ln = res.line > 0 ? res.line : 1;
       probs = [{
         file: fileName,
-        line: res.line > 0 ? res.line : 1,
+        line: ln,
         col: 1,
         severity: 'error',
-        wrong: lang,
+        category: inferDiagCategory(lang, firstMeaningful, 'error'),
+        wrong: extractOffendingToken(sourceCode, ln, 1, firstMeaningful),
         correct: 'Check line',
-        message: ((res.stderr || '').trim().split('\n')[0] || `${lang} error`).slice(0, 260),
+        message: firstMeaningful,
       }];
     }
     const errs = probs.filter((p) => p.severity !== 'warning').length;
     const warns = probs.filter((p) => p.severity === 'warning').length;
     emit('status', { stage: compileOnly ? 'compiling' : 'running', runId: `${lang}-${Date.now()}`, compiler: compilerLabel, execLabel: `device/${lang}/${fileName}` });
-    emit('problems', { items: probs, errors: errs, warnings: warns, compileMs: ms, compiler: compilerLabel });
+    emit('problems', { items: probs, errors: res.ok ? 0 : (errs || 1), warnings: warns, compileMs: ms, compiler: compilerLabel });
     if (!compileOnly && res.stdout) emit('stdout', { data: res.stdout });
     if (res.stderr) emit('stderr', { data: res.stderr.endsWith('\n') ? res.stderr : res.stderr + '\n' });
     const stage = (res.errorType === 'unavailable') ? 'setup' : (compileOnly || res.errorType === 'compile_error' ? 'compile' : 'run');
-    emit('exit', { code: res.exitCode ?? (res.ok ? 0 : 1), durationMs: compileOnly ? 0 : ms, compileMs: ms, stage, errorType: res.errorType || (res.ok ? 'none' : 'runtime_error'), errors: errs || (res.ok ? 0 : 1), warnings: warns });
+    emit('exit', { code: res.exitCode ?? (res.ok ? 0 : 1), durationMs: compileOnly ? 0 : ms, compileMs: ms, stage, errorType: res.errorType || (res.ok ? 'none' : 'runtime_error'), errors: res.ok ? 0 : (errs || 1), warnings: warns });
   }
 
   window.MCRuntimesV4 = {
+    extractOffendingToken,
+    inferDiagCategory,
     compileTypeScriptReal,
     ensureTypeScript,
     runTypeScriptReal,

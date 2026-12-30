@@ -1629,29 +1629,29 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
     // 3. Real Native Android / ART / JNI / OS Runtimes (ZERO Termux, ZERO PC, ZERO server)
     if (lang === 'lua' && bridge && typeof bridge.runLua === 'function' && v4) {
       const resJson = bridge.runLua(code, stdinText || '', path, Boolean(compileOnly), 15000);
-      v4.emitNativeJsonResult('lua', path, resJson, compileOnly, t0, emit);
+      v4.emitNativeJsonResult('lua', path, resJson, compileOnly, t0, emit, code);
       return;
     }
     if (lang === 'ruby' && bridge && typeof bridge.runRuby === 'function' && v4) {
       const resJson = bridge.runRuby(code, stdinText || '', path, Boolean(compileOnly), 15000);
-      v4.emitNativeJsonResult('ruby', path, resJson, compileOnly, t0, emit);
+      v4.emitNativeJsonResult('ruby', path, resJson, compileOnly, t0, emit, code);
       return;
     }
     if (lang === 'c' && bridge && typeof bridge.runC === 'function' && v4) {
       const fs = loadLangFS('c');
       const resJson = bridge.runC(path, code, JSON.stringify(fs), stdinText || '', Boolean(compileOnly), 20000);
-      v4.emitNativeJsonResult('c', path, resJson, compileOnly, t0, emit);
+      v4.emitNativeJsonResult('c', path, resJson, compileOnly, t0, emit, code);
       return;
     }
     if (lang === 'java' && bridge && typeof bridge.runJava === 'function' && v4) {
       const fs = loadLangFS('java');
       const resJson = bridge.runJava(path, code, JSON.stringify(fs), stdinText || '', Boolean(compileOnly), 25000);
-      v4.emitNativeJsonResult('java', path, resJson, compileOnly, t0, emit);
+      v4.emitNativeJsonResult('java', path, resJson, compileOnly, t0, emit, code);
       return;
     }
     if (lang === 'bash' && bridge && typeof bridge.runShell === 'function' && v4) {
       const resJson = bridge.runShell(code, stdinText || '', Boolean(compileOnly), 15000);
-      v4.emitNativeJsonResult('bash', path, resJson, compileOnly, t0, emit);
+      v4.emitNativeJsonResult('bash', path, resJson, compileOnly, t0, emit, code);
       return;
     }
 
@@ -1685,7 +1685,9 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
               catch (e2) { if (e2.message === e.message) { ln = k; break; } }
             }
           }
-          problems = [{ line: Math.min(ln, lineCount), col: cl, severity: 'error', wrong: 'syntax', correct: 'Check line', message: e.message }];
+          const finalLn = Math.min(ln, lineCount);
+          const tok = v4 && v4.extractOffendingToken ? v4.extractOffendingToken(code, finalLn, cl, e.message) : '—';
+          problems = [{ file: path, line: finalLn, col: cl, severity: 'error', category: 'Syntax', wrong: tok, correct: 'Check line', message: e.message }];
         }
       } else if (lang === 'json') {
         try { JSON.parse(code); } catch (e) {
@@ -1709,7 +1711,8 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
               }
             }
           }
-          problems = [{ line: ln, col: cl, severity: 'error', wrong: 'json', correct: 'Check syntax', message: msg }];
+          const tok = v4 && v4.extractOffendingToken ? v4.extractOffendingToken(code, ln, cl, msg) : '—';
+          problems = [{ file: path, line: ln, col: cl, severity: 'error', category: 'Syntax', wrong: tok, correct: 'Check syntax', message: msg }];
         }
       }
 
@@ -1735,8 +1738,9 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
           if (mLineErr || sqlOut.startsWith('SQL_ERROR:')) {
             const errLn = mLineErr ? Math.max(1, parseInt(mLineErr[1], 10)) : 1;
             const errMsg = mLineErr ? mLineErr[2].trim() : sqlOut.slice('SQL_ERROR:'.length).trim();
+            const tok = v4 && v4.extractOffendingToken ? v4.extractOffendingToken(code, errLn, 1, errMsg) : '—';
             emit('stderr', { data: `SQL Error (line ${errLn}): ${errMsg}\n` });
-            emit('problems', { items: [{ line: errLn, col: 1, severity: 'error', wrong: 'SQL', correct: 'Check query', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
+            emit('problems', { items: [{ file: path, line: errLn, col: 1, severity: 'error', category: 'SQL', wrong: tok, correct: 'Check query', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
             emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
             return;
           }
@@ -1751,8 +1755,10 @@ console.log("Sum:", sum, "| Avg:", (sum / nums.length).toFixed(2));
           const cand = Math.max(1, parseInt(m[1], 10) - 2);
           if (cand <= lineCount) { ln = cand; cl = Math.max(1, parseInt(m[2], 10)); break; }
         }
-        emit('stderr', { data: String(err.message || err) + '\n' });
-        emit('problems', { items: [{ line: ln, col: cl, severity: 'error', wrong: 'runtime', correct: 'Check line', message: String(err.message || err) }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
+        const errMsg = String(err.message || err);
+        const tok = v4 && v4.extractOffendingToken ? v4.extractOffendingToken(code, ln, cl, errMsg) : '—';
+        emit('stderr', { data: errMsg + '\n' });
+        emit('problems', { items: [{ file: path, line: ln, col: cl, severity: 'error', category: 'Runtime', wrong: tok, correct: 'Check line', message: errMsg }], errors: 1, warnings: warns, compileMs, compiler: compilerName });
         emit('exit', { code: 1, durationMs: Math.round(performance.now() - rt0), compileMs, stage: 'run', errorType: 'runtime_error', errors: 1, warnings: warns });
       }
       return;

@@ -129,6 +129,22 @@ public final class JavaBridge {
             try { line = Integer.parseInt(m.group(3)); } catch (Exception ignored) {}
             String[] lines = b.split("\\r?\\n");
             String msg = "";
+            String srcLine = "";
+            int col = 1;
+            int caretLen = 1;
+            for (int i = 0; i < lines.length; i++) {
+                String t = lines[i];
+                String tr = t.trim();
+                if (tr.startsWith("^") && i > 0) {
+                    srcLine = lines[i - 1];
+                    int firstCaret = t.indexOf('^');
+                    if (firstCaret >= 0) {
+                        col = firstCaret + 1;
+                        int lastCaret = t.lastIndexOf('^');
+                        caretLen = Math.max(1, lastCaret - firstCaret + 1);
+                    }
+                }
+            }
             for (int i = lines.length - 1; i >= 0; i--) {
                 String t = lines[i].trim();
                 if (!t.isEmpty() && !t.startsWith("^") && !t.contains("problems (") && !t.contains("problem (")) {
@@ -137,11 +153,22 @@ public final class JavaBridge {
                 }
             }
             if (msg.isEmpty()) msg = "Java compilation " + sev;
+            String wrong = "—";
+            if (!srcLine.isEmpty() && col - 1 < srcLine.length()) {
+                int end = Math.min(srcLine.length(), col - 1 + caretLen);
+                String cand = srcLine.substring(Math.max(0, col - 1), end).trim();
+                if (!cand.isEmpty() && cand.length() <= 40) wrong = cand;
+            }
+            String category = "warning".equals(sev) ? "Warning"
+                : (msg.toLowerCase(java.util.Locale.ROOT).contains("cannot convert") || msg.toLowerCase(java.util.Locale.ROOT).contains("type") || msg.toLowerCase(java.util.Locale.ROOT).contains("resolved") ? "Type/Semantic" : "Syntax");
             if (count > 0) sb.append(",");
             sb.append("{\"file\":\"").append(LuaBridge.escapeJson(file))
               .append("\",\"line\":").append(line)
-              .append(",\"col\":1,\"severity\":\"").append(sev)
-              .append("\",\"wrong\":\"java\",\"correct\":\"Check line\",\"message\":\"")
+              .append(",\"col\":").append(col)
+              .append(",\"severity\":\"").append(sev)
+              .append("\",\"category\":\"").append(category)
+              .append("\",\"wrong\":\"").append(LuaBridge.escapeJson(wrong))
+              .append("\",\"correct\":\"Check line\",\"message\":\"")
               .append(LuaBridge.escapeJson(msg)).append("\"}");
             if (++count >= 30) break;
         }
@@ -187,7 +214,6 @@ public final class JavaBridge {
             List<String> ecjArgs = new ArrayList<>();
             ecjArgs.add("-1.8");
             ecjArgs.add("-encoding"); ecjArgs.add("UTF-8");
-            ecjArgs.add("-nowarn");
             ecjArgs.add("-bootclasspath"); ecjArgs.add(rtStub.getAbsolutePath());
             ecjArgs.add("-sourcepath"); ecjArgs.add(srcDir.getAbsolutePath());
             ecjArgs.add("-d"); ecjArgs.add(clsDir.getAbsolutePath());

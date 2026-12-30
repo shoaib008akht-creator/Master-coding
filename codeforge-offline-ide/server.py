@@ -396,21 +396,40 @@ def _extract_word_fix(src_lines: List[str], line_num: int, col_num: int, message
     stripped = src_line.rstrip()
     msg_low = message.lower()
 
-    # Missing semicolon (GCC/Clang/Java/JS/PHP/C#/Rust)
-    if "expected ';'" in msg_low or "expected ‘;’" in msg_low or "';' expected" in msg_low or "missing semicolon" in msg_low:
+    # Missing semicolon (GCC/Clang/TinyCC/Java/JS/PHP/C#/Rust)
+    if any(k in msg_low for k in ("expected ';'", "expected ‘;’", "';' expected", "missing semicolon")):
+        m_before = re.search(r"(?:before|got)\s+['‘]([^'’]+)['’]", message)
+        if stripped.endswith(";") and m_before:
+            prev_line = ""
+            for p_idx in range(line_num - 2, -1, -1):
+                cand = src_lines[p_idx].rstrip()
+                if cand.strip() and not cand.strip().startswith("//"):
+                    prev_line = cand
+                    break
+            if prev_line and not prev_line.endswith((";", "{", "}", ":")):
+                pm = re.search(r"(\S+)\s*$", prev_line)
+                pw = pm.group(1) if pm else m_before.group(1)
+                return pw, f"{pw};", message.strip()
+            return m_before.group(1), ";", message.strip()
         tok_match = re.search(r"(\S+)\s*$", stripped)
         wrong = tok_match.group(1) if tok_match else "(end)"
-        return wrong, f"{wrong};", "expected ';' here at the end of this statement"
+        return wrong, f"{wrong};" if not wrong.endswith(";") else ";", message.strip()
 
     # Missing closing parenthesis / brace
     if "expected ')'" in msg_low or "')' expected" in msg_low:
         tok_match = re.search(r"(\S+)\s*$", stripped)
         wrong = tok_match.group(1) if tok_match else ")"
-        return wrong, f"{wrong})", "expected ')' to close the parenthesis"
+        return wrong, f"{wrong})", message.strip()
     if "expected '}'" in msg_low or "'}' expected" in msg_low:
-        return stripped.strip() or "(end)", "}", "expected '}' to close the code block"
+        return stripped.strip() or "(end)", "}", message.strip()
 
-    # Undeclared identifier with GCC suggestion: did you mean 'printf'?
+    # Missing include file (TinyCC / GCC / Clang)
+    m_inc = re.search(r"(?:include file '([^']+)' not found|'([^']+)' file not found|([^:\s]+): No such file or directory)", message)
+    if m_inc:
+        hdr = m_inc.group(1) or m_inc.group(2) or m_inc.group(3)
+        return hdr, f"Check #include <{hdr}>", message.strip()
+
+    # Undeclared identifier with GCC/Clang suggestion
     m_did = re.search(r"did you mean '([^']+)'", message)
     m_name = re.search(r"'([^']+)'\s+(?:undeclared|was not declared|is not defined)", message)
     if m_did and m_name:
@@ -421,7 +440,12 @@ def _extract_word_fix(src_lines: List[str], line_num: int, col_num: int, message
             return name, "#include <stdio.h>", f"'{name}' requires #include <stdio.h> at the top"
         if name in {"cout", "cin", "endl"}:
             return name, "std::" + name, f"'{name}' requires #include <iostream> and std::{name}"
-        return name, f"int {name}", message.strip()
+        return name, f"Declare {name}", message.strip()
+
+    # TinyCC "got 'tok'" or explicit quoted token
+    m_got = re.search(r"(?:got|near)\s+'([^']+)'", message)
+    if m_got:
+        return m_got.group(1), "Check line", message.strip()
 
     # Python SyntaxError / NameError
     if "was never closed" in msg_low:
@@ -434,13 +458,26 @@ def _extract_word_fix(src_lines: List[str], line_num: int, col_num: int, message
         return m_py_name.group(1), f"# define {m_py_name.group(1)}", message.strip()
 
     # Token near column fallback
-    if src_line:
+    if src_line.strip():
         idx = max(0, min(len(src_line) - 1, col_num - 1))
-        m_tok = re.match(r"[\w$]+|\S+", src_line[idx:])
+        m_tok = re.match(r"[\w$]+|\S+", src_line[idx:].strip())
         wrong = m_tok.group(0) if m_tok else stripped.strip()[:16]
     else:
         wrong = "—"
     return wrong, "Check line", message.strip()
+
+
+def _infer_diag_category(sev: str, msg: str) -> str:
+    if sev == "warning":
+        return "Warning"
+    low = msg.lower()
+    if any(k in low for k in ("include", "macro", "no such file", "file not found")):
+        return "Preprocessor"
+    if "undefined reference" in low or "undefined symbol" in low or "ld returned" in low:
+        return "Linker"
+    if any(k in low for k in ("undeclared", "incompatible", "type", "not assignable")):
+        return "Type/Semantic"
+    return "Syntax"
 
 
 def parse_diagnostics(language: str, output: str, target_rel: str, code: str = "") -> List[Dict[str, Any]]:
@@ -450,24 +487,43 @@ def parse_diagnostics(language: str, output: str, target_rel: str, code: str = "
     src_lines = code.splitlines()
 
     if language in {"c", "cpp", "go"}:
+        # Filter out GCC/Clang/TinyCC include-chain & context lines before regex parsing!
+        clean_lines: List[str] = []
+        for ln_raw in output.splitlines():
+            tr = ln_raw.strip()
+            if (not tr
+                or tr.startswith("In file included from ")
+                or tr.startswith("from ")
+                or tr.startswith("^")
+                or tr.startswith("~")
+                or tr.startswith("|")
+                or ": In function " in tr
+                or ": At top level:" in tr):
+                continue
+            clean_lines.append(ln_raw)
+        filtered = "\n".join(clean_lines)
         pat = re.compile(r"^(.+?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note)?:?\s*(.+)$", re.MULTILINE)
-        for m in pat.finditer(output):
+        for m in pat.finditer(filtered):
             fpath, line_s, col_s, sev, msg = m.groups()
-            if "In function" in msg or msg.strip().startswith("^") or sev == "note":
+            if sev == "note":
                 continue
             if language == "go" and sev is None:
                 if fpath.strip().startswith("#"):
                     continue
                 sev = "error"
+            if language in {"c", "cpp"} and sev is None:
+                continue
             ln = int(line_s)
             cl = int(col_s) if col_s else 1
+            norm_sev = "warning" if sev == "warning" else "error"
             wrong, correct, clean_msg = _extract_word_fix(src_lines, ln, cl, msg)
             items.append({
                 "file": os.path.basename(fpath) if "/" in fpath else fpath,
                 "path": target_rel,
                 "line": ln,
                 "col": cl,
-                "severity": "warning" if sev == "warning" else "error",
+                "severity": norm_sev,
+                "category": _infer_diag_category(norm_sev, clean_msg),
                 "wrong": wrong,
                 "correct": correct,
                 "message": clean_msg,

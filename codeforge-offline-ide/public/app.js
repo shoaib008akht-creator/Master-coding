@@ -982,19 +982,24 @@
 
     el.errBanner.className = 'mc-err-banner' + (errs.length ? '' : ' ok');
     el.errBanner.textContent = errs.length
-      ? `Total ${errs.length} error(s) — tap any row to jump cursor to that exact line`
+      ? `Total ${errs.length} error(s)${warns.length ? `, ${warns.length} warning(s)` : ''} — tap any row to jump cursor to that exact line`
       : `${warns.length} warning(s) found — you can still run the program`;
 
     el.errTableBody.innerHTML = '';
     problems.forEach((p) => {
+      const isWarn = p.severity === 'warning';
       const tr = document.createElement('tr');
-      tr.className = 'mc-err-row';
+      tr.className = 'mc-err-row' + (isWarn ? ' warn' : '');
+      if (isWarn) tr.style.background = '#fffbeb';
+      const metaPrefix = p.category ? `[${p.category}] ` : '';
+      const fileInfo = p.file ? `${p.file}:${p.line}:${p.col || 1}` : `Line ${p.line}`;
+      tr.title = `${fileInfo} — tap to jump`;
       tr.innerHTML = `
         <td><strong>${p.line}</strong></td>
         <td>${p.col || 1}</td>
-        <td><span class="mc-wrong-word">${esc(p.wrong || '—')}</span></td>
+        <td><span class="mc-wrong-word" style="${isWarn ? 'color:#92400e;background:#fef3c7;' : ''}">${esc(p.wrong || '—')}</span></td>
         <td><span class="mc-correct-word" title="Tap to auto-fix">${esc(p.correct || 'Fix')}</span></td>
-        <td>${esc(p.message)}</td>
+        <td>${esc(metaPrefix + (p.message || ''))}</td>
       `;
       tr.onclick = () => jumpTo(p.line, p.col || 1, p);
       tr.querySelector('.mc-correct-word').onclick = (e) => { e.stopPropagation(); applyQuickFix(p); };
